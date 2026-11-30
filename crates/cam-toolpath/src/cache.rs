@@ -101,7 +101,7 @@ pub fn adaptive_clearing_revision(operation: &Operation) -> Option<u32> {
     let has_engagement_formula =
         |parameter| operation.parameter_expressions().contains_key(&parameter);
     match operation {
-        Operation::Adaptive(_) => true,
+        Operation::Adaptive(_) => return Some(4),
         Operation::Pocket(p) => p.clear.adaptive_enabled.unwrap_or_else(|| {
             p.clear.clearing.engagement > 0.0
                 || has_engagement_formula(OperationParameter::Engagement)
@@ -115,7 +115,7 @@ pub fn adaptive_clearing_revision(operation: &Operation) -> Option<u32> {
         }),
         _ => false,
     }
-    .then_some(4)
+    .then_some(5)
 }
 
 /// Revision for operations that can emit concentric clearing passes.

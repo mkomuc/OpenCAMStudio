@@ -316,7 +316,7 @@ pub(crate) fn clear_validated(
                 .chain(std::iter::once(moves.as_slice()))
             {
                 let mut candidate = Program::new();
-                let emitted = if let Some(linked) = crate::frontadvance::link_cleared_travel(
+                let linked = crate::frontadvance::link_cleared_travel(
                     moves,
                     region,
                     job.radius,
@@ -324,7 +324,21 @@ pub(crate) fn clear_validated(
                     job.clearing.engagement,
                     cancel,
                     prefer_stay_down.then_some(crate::frontadvance::MAX_3D_LINK_CHECK_VERTICES),
-                ) {
+                )
+                .or_else(|| {
+                    // A continuous frontier can carry its final lead even when
+                    // there is no optimized travel to link between cutting sections.
+                    (!prefer_stay_down
+                        && configured_leads
+                        && !cancel.is_cancelled()
+                        && moves.iter().skip(1).all(|&(_, cutting)| cutting))
+                    .then(|| crate::frontadvance::LinkedFrontier {
+                        moves: moves.to_vec(),
+                        air: vec![false; moves.len()],
+                        feed_links: vec![false; moves.len()],
+                    })
+                });
+                let emitted = if let Some(linked) = linked {
                     if prefer_stay_down {
                         let arcs = flat_floor.then(|| {
                             crate::adaptive_linking::floor_links(&linked, job, true, cancel)
@@ -1023,6 +1037,131 @@ mod tests {
             helix: None,
             spindle: cam_cldata::SpindleDir::Cw,
         }
+    }
+
+    fn wide_round_pocket() -> (Polygon, Vec<Polygon>) {
+        // A 78 mm circular wall sampled at the same chord tolerance as a CAD
+        // pocket boundary. Build it here so the tests can run without a project.
+        let outline = Contour::new(
+            (1..=139)
+                .map(|vertex| {
+                    let angle =
+                        std::f64::consts::PI + std::f64::consts::TAU / 139.0 * vertex as f64;
+                    Point::new(39.0 * angle.cos(), 39.0 * angle.sin())
+                })
+                .collect(),
+        );
+        let region = Polygon::new(outline).unwrap();
+        let guard = cam_geo::offset(
+            std::slice::from_ref(&region),
+            -3.0,
+            cam_geo::JoinStyle::Round,
+        )
+        .unwrap();
+        (region, guard)
+    }
+
+    #[test]
+    fn continuous_adaptive_pocket_keeps_its_exit_arc_without_rapid_links() {
+        let (region, guard) = wide_round_pocket();
+        let engagement = 2.4;
+        let lead = Lead::Arc { radius: 0.6 };
+        let job = ClearJob {
+            guard: &guard,
+            lift_height: 0.2,
+            lead_in: lead,
+            lead_out: lead,
+            ..frame_clearjob(Clearing {
+                engagement,
+                climb: true,
+            })
+        };
+        let cancel = CancelToken::new();
+        let frontier = crate::frontadvance::front_advance_certified(
+            &region,
+            job.radius,
+            job.finish,
+            engagement,
+            None,
+            job.simplification_tolerance,
+        )
+        .unwrap();
+        assert!(frontier[1..].iter().all(|&(_, cutting)| cutting));
+        assert!(crate::frontadvance::link_cleared_travel(
+            &frontier, &region, job.radius, job.finish, engagement, &cancel, None,
+        )
+        .is_none());
+
+        let mut program = Program::new();
+        let levels = [-15.0, -20.0];
+        let result = clear_validated(
+            &mut program,
+            &region,
+            &job,
+            &Heights::new(15.0, 5.0, 0.0),
+            &levels,
+            &cancel,
+            None,
+            |_| true,
+        )
+        .unwrap();
+        assert!(!result.concentric);
+        assert_eq!(result.paths, 1);
+        assert_eq!(
+            count(&program, |step| matches!(
+                step, Step::Linear { tag, .. } if tag.kind == MoveKind::Plunge
+            )),
+            levels.len()
+        );
+        let exit_heights: Vec<_> = program
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                Step::Arc {
+                    end, center, tag, ..
+                } if tag.kind == MoveKind::LeadOut => {
+                    assert!(((end.x - center.x).hypot(end.y - center.y) - 0.6).abs() < 1e-9);
+                    Some(end.z)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exit_heights, levels);
+        program.validate().unwrap();
+    }
+
+    #[test]
+    fn continuous_adaptive_pocket_falls_back_when_its_exit_lead_does_not_fit() {
+        let (region, guard) = wide_round_pocket();
+        let job = ClearJob {
+            guard: &guard,
+            lead_out: Lead::Arc { radius: 100.0 },
+            ..frame_clearjob(Clearing {
+                engagement: 2.4,
+                climb: true,
+            })
+        };
+        let mut program = Program::new();
+        let result = clear_validated(
+            &mut program,
+            &region,
+            &job,
+            &Heights::new(15.0, 5.0, 0.0),
+            &[-5.0],
+            &CancelToken::new(),
+            None,
+            |_| true,
+        )
+        .unwrap();
+        assert!(result.concentric);
+        assert!(result.paths > 1);
+        assert_eq!(
+            count(&program, |step| matches!(
+                step, Step::Arc { tag, .. } if tag.kind == MoveKind::LeadOut
+            )),
+            0
+        );
+        program.validate().unwrap();
     }
 
     #[test]
