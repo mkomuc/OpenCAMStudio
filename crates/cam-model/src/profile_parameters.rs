@@ -398,7 +398,7 @@ impl ProfileOp {
                     && angle_deg.is_finite()
                     && angle_deg > 0.
                     && angle_deg < 90. => {}
-            Plunge::Helix { radius, pitch }
+            Plunge::Helix { radius, pitch, .. }
                 if radius.is_finite() && pitch.is_finite() && radius > 0. && pitch > 0. => {}
             _ => {
                 return Err(
@@ -464,7 +464,11 @@ impl ProfileOp {
         let span = top - bottom;
         let drop = self.stepdown.min(span);
         let entry_steps = match self.plunge {
-            Plunge::Helix { pitch, .. } => drop / pitch * 2.,
+            Plunge::Helix {
+                pitch,
+                ramp_clearance,
+                ..
+            } => (drop + ramp_clearance.unwrap_or(0.0)) / pitch * 2.,
             Plunge::ZigZag { length, angle_deg } => drop / (length * angle_deg.to_radians().tan()),
             _ => 0.,
         };

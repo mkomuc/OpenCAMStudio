@@ -864,6 +864,7 @@ fn ramp_rpm_is_restored_before_cutting_and_invalid_restoration_is_rejected() {
     op.plunge = Plunge::Helix {
         radius: 1.,
         pitch: 1.,
+        ramp_clearance: Some(0.0),
     };
     op.passes.ramp_rpm = 500.;
     let r = run(op.clone());

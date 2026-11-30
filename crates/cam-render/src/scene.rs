@@ -62,7 +62,7 @@ fn dim(c: Color) -> Color {
 /// dashing both would make the distinction the colour already carries harder to see,
 /// not easier.
 fn dashed_for(kind: MoveKind) -> bool {
-    matches!(kind, MoveKind::Traverse)
+    matches!(kind, MoveKind::Traverse | MoveKind::Resume)
 }
 
 /// The colour a backplot move is drawn in, by its role.
@@ -70,7 +70,7 @@ fn color_for(kind: MoveKind) -> Color {
     match kind {
         MoveKind::Link | MoveKind::Retract => RAPID,
         MoveKind::LeadOut => PLUNGE,
-        MoveKind::Traverse => TRAVERSE,
+        MoveKind::Traverse | MoveKind::Resume => TRAVERSE,
         MoveKind::Cutting => CUT,
         MoveKind::Plunge | MoveKind::LeadIn => PLUNGE,
     }

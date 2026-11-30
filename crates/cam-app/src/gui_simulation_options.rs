@@ -280,7 +280,7 @@ impl SimulationPlayer {
                 continue;
             };
             let visible = match tag.kind {
-                MoveKind::Link | MoveKind::Traverse => prefs.show_links,
+                MoveKind::Link | MoveKind::Traverse | MoveKind::Resume => prefs.show_links,
                 MoveKind::Cutting => prefs.show_cutting,
                 _ => prefs.show_leads,
             } && self.path_operation.is_none_or(|id| tag.op_id == id)
@@ -297,7 +297,7 @@ impl SimulationPlayer {
                 && matches!(step.step, Step::Linear { .. } | Step::Arc { .. })
                 && !matches!(
                     tag.kind,
-                    MoveKind::Link | MoveKind::Retract | MoveKind::Traverse
+                    MoveKind::Link | MoveKind::Retract | MoveKind::Traverse | MoveKind::Resume
                 )
             {
                 flush(&mut run, &mut scene);

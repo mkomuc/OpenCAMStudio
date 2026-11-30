@@ -54,11 +54,21 @@ impl App {
         self.user_default_source(op, &format!("option.{name}"))
     }
 
-    fn user_parameter_default(&self, field: Field) -> Option<&str> {
-        self.user_default_source(
-            self.parameter_operation()?,
-            &self.parameter_default_key(field)?,
-        )
+    fn user_parameter_default(&self, field: Field) -> Option<String> {
+        let op = self.parameter_operation()?;
+        if let Some(source) = self.user_default_source(op, &self.parameter_default_key(field)?) {
+            return Some(source.into());
+        }
+        if field == Field::HelixDiameter {
+            let radius = self.user_default_source(op, "plungeA.Helix")?;
+            let radius = radius.trim();
+            return Some(if let Some(expression) = radius.strip_prefix('=') {
+                format!("=({expression}) * 2")
+            } else {
+                (radius.parse::<f64>().ok()? * 2.0).to_string()
+            });
+        }
+        None
     }
 
     pub(super) fn seed_user_parameter_defaults(&mut self, include: impl Fn(Field) -> bool) {
@@ -69,7 +79,7 @@ impl App {
             .inspector_fields()
             .into_iter()
             .filter(|field| include(*field) && !self.creation_edited_fields.contains(field))
-            .filter_map(|field| Some((field, self.user_parameter_default(field)?.to_owned())))
+            .filter_map(|field| Some((field, self.user_parameter_default(field)?)))
             .collect();
         for (field, source) in defaults {
             self.fields.insert(field, source);
@@ -80,6 +90,9 @@ impl App {
     fn system_parameter_default(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
         let parameter = parameter(field)?;
+        if let Some(source) = parameter.ramp_clearance_default_source(op) {
+            return Some(format!("={source}"));
+        }
         if let Some((plunge, first, _)) = self.plunge_param(field) {
             let (a, b) = plunge_params(PlungeKind::of(plunge).to_plunge());
             return Some(fmt_num(if first { a } else { b }));
@@ -154,7 +167,7 @@ impl App {
             Action::Save => self.save_parameter_default(field, Self::save_preferences),
             Action::ResetUser | Action::ResetSystem => {
                 let source = if matches!(action, Action::ResetUser) {
-                    self.user_parameter_default(field).map(str::to_owned)
+                    self.user_parameter_default(field)
                 } else {
                     self.system_parameter_default(field)
                 };

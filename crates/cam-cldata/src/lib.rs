@@ -80,6 +80,9 @@ pub enum MoveKind {
     /// brackets a tool change (`M6`) or a manual reorientation (`M00`), distinct from
     /// an operation's own `Link`/`Retract` so the backplot can render it apart.
     Traverse,
+    /// Re-establish clearance with a Z-only rapid after controller-owned positioning.
+    /// The XY coordinates anchor the preview and are omitted by the post.
+    Resume,
     /// A vertical entry into the material.
     Plunge,
 }

@@ -49,6 +49,9 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                     fields.push(Field::PlungeB);
                 }
             }
+            if matches!(p.plunge, Plunge::Helix { .. }) {
+                fields.push(Field::RampClearance);
+            }
             fields
         }
         Operation::Pocket(p) => {
@@ -75,7 +78,15 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
             match p.clear.plunge {
                 Plunge::Straight => {}
                 Plunge::Ramp { .. } => fields.push(Field::PlungeA),
-                Plunge::Helix { .. } | Plunge::ZigZag { .. } => {
+                Plunge::Helix { .. } => {
+                    fields.extend([
+                        Field::HelixDiameter,
+                        Field::MinimumHelixDiameter,
+                        Field::PlungeB,
+                        Field::RampClearance,
+                    ]);
+                }
+                Plunge::ZigZag { .. } => {
                     fields.push(Field::PlungeA);
                     fields.push(Field::PlungeB);
                 }
@@ -189,6 +200,9 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                     fields.push(Field::PlungeB);
                 }
             }
+            if matches!(c.plunge, Plunge::Helix { .. }) {
+                fields.push(Field::RampClearance);
+            }
             // The clearing pass is a pocket over a derived region, so it gets a
             // pocket's controls -- all but two. `Depth` is not its own (the
             // carve's cap sets it), and a wall finishing allowance would leave a
@@ -217,6 +231,9 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                         fields.push(Field::ClearPlungeA);
                         fields.push(Field::ClearPlungeB);
                     }
+                }
+                if matches!(cl.params.plunge, Plunge::Helix { .. }) {
+                    fields.push(Field::ClearRampClearance);
                 }
             }
             fields
@@ -270,6 +287,7 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
             fields
         }
         Operation::Adaptive(_) => vec![
+            Field::RampClearance,
             Field::LiftHeight,
             Field::LeadInSize,
             Field::LeadOutSize,

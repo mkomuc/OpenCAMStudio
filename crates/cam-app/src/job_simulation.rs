@@ -1257,6 +1257,7 @@ mod tests {
             };
             setup.operations = vec![Operation::Pocket(PocketOp {
                 maximum_stepover: None,
+                minimum_helix_diameter: None,
                 parameter_expressions: Default::default(),
                 wrap: None,
                 additional_regions: Vec::new(),

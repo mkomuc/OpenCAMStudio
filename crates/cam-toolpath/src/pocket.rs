@@ -83,6 +83,27 @@ impl Strategy for PocketStrategy {
 impl PocketStrategy {
     fn compute_resolved_parameters(&self, env: &JobEnv, cancel: &CancelToken) -> StrategyResult {
         let op = &self.op;
+        let plunge = op
+            .clear
+            .plunge
+            .with_default_ramp_clearance(op.clear.stepdown, env.heights.top_of_stock + op.depth);
+        if let Err(message) = plunge.validate_ramp_clearance() {
+            return StrategyResult {
+                diagnostics: vec![Diagnostic::error(message)],
+                ..Default::default()
+            };
+        }
+        if matches!(
+            op.clear.plunge,
+            cam_model::Plunge::Helix {
+                ramp_clearance: None,
+                ..
+            }
+        ) {
+            let mut resolved = self.clone();
+            resolved.op.clear.plunge = plunge;
+            return resolved.compute_resolved_parameters(env, cancel);
+        }
         if !op.clear.pocket_adaptive_enabled() && op.clear.clearing.engagement != 0.0 {
             let mut plain = self.clone();
             plain.op.clear.clearing.engagement = 0.0;
@@ -376,7 +397,7 @@ impl PocketStrategy {
         // pocket narrower than the lead) is dropped to a plain wall pass.
         let guard =
             offset(std::slice::from_ref(&region), -first, JoinStyle::Round).unwrap_or_default();
-        let helix = match PocketHelix::new(&guard, op.clear.plunge) {
+        let helix = match PocketHelix::new(&guard, op.clear.plunge, op.minimum_helix_diameter) {
             Ok(helix) => helix,
             Err(reason) => {
                 fail!("operation {}: pocket toolpath failed: {reason}", op.id)
@@ -859,7 +880,7 @@ fn emit_with_finishing(
     }
     let helices: Vec<_> = paths
         .iter()
-        .map(|(_, guard)| PocketHelix::new(guard, op.clear.plunge))
+        .map(|(_, guard)| PocketHelix::new(guard, op.clear.plunge, op.minimum_helix_diameter))
         .collect::<Result<_, _>>()?;
     let mut from_z = env.heights.top_of_stock;
     for (level, &z) in levels.iter().enumerate() {
@@ -969,6 +990,7 @@ mod tests {
             };
             let op = PocketOp {
                 maximum_stepover: None,
+                minimum_helix_diameter: None,
                 parameter_expressions: Default::default(),
                 id: 0,
                 tool: 1,
@@ -1136,6 +1158,7 @@ mod tests {
     fn keep_tool_down_connects_levels_and_finishing_and_preserves_final_retract() {
         let mut op = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -1214,6 +1237,7 @@ mod tests {
         // retract *per level*, not per ring — and the rings are still all cut.
         let op = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -1270,6 +1294,7 @@ mod tests {
     fn helix_plunge_pocket_enters_on_helical_arcs() {
         let op = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -1302,6 +1327,7 @@ mod tests {
                 plunge: Plunge::Helix {
                     radius: 1.0,
                     pitch: 0.5,
+                    ramp_clearance: Some(0.0),
                 },
                 lead_overlap: 0.0,
                 lead_in: Lead::None,
@@ -1350,7 +1376,11 @@ mod tests {
         operation.clear.multiple_depths.enabled = false;
         operation.clear.adaptive_enabled = Some(adaptive);
         operation.clear.clearing.engagement = if adaptive { 2.4 } else { 0.0 };
-        operation.clear.plunge = Plunge::Helix { radius, pitch: 3.0 };
+        operation.clear.plunge = Plunge::Helix {
+            radius,
+            pitch: 3.0,
+            ramp_clearance: Some(0.0),
+        };
         operation.clear.lead_in = Lead::Arc { radius: 0.6 };
         operation.clear.lead_out = Lead::Arc { radius: 0.6 };
         operation.finishing = cam_model::PocketFinishing {
@@ -1362,8 +1392,14 @@ mod tests {
         operation
     }
 
-    fn narrow_helix_pocket(radius: f64, adaptive: bool) -> StrategyResult {
-        PocketStrategy::new(narrow_helix_operation(radius, adaptive)).compute(
+    fn narrow_helix_pocket(
+        radius: f64,
+        minimum_diameter: Option<f64>,
+        adaptive: bool,
+    ) -> StrategyResult {
+        let mut operation = narrow_helix_operation(radius, adaptive);
+        operation.minimum_helix_diameter = minimum_diameter;
+        PocketStrategy::new(operation).compute(
             &JobEnv {
                 heights: Heights::new(15.0, 5.0, 0.0),
                 tools: &tools(6.0),
@@ -1423,7 +1459,7 @@ mod tests {
         for adaptive in [false, true] {
             // 13 mm slot minus the 6 mm cutter and two 1 mm finishing allowances.
             // The 5 mm orbit fits exactly across the usable roughing width.
-            let result = narrow_helix_pocket(2.5, adaptive);
+            let result = narrow_helix_pocket(2.5, None, adaptive);
             assert!(!result.has_errors(), "{:?}", result.diagnostics);
             result.program.validate().unwrap();
             let moves = result.program.steps();
@@ -1470,17 +1506,17 @@ mod tests {
     #[test]
     fn pocket_helix_that_exceeds_roughing_width_reports_an_error() {
         for adaptive in [false, true] {
-            let result = narrow_helix_pocket(2.51, adaptive);
+            let result = narrow_helix_pocket(2.51, None, adaptive);
             assert!(result.has_errors());
             assert!(result.program.steps().is_empty());
             assert!(
                 result.diagnostics.iter().any(|diagnostic| {
                     diagnostic
                         .message
-                        .contains("Helix with radius 2.51 mm does not fit")
+                        .contains("Helix with diameter 5.02 mm does not fit")
                         && diagnostic
                             .message
-                            .contains("The maximum fitting helix radius is 2.500 mm.")
+                            .contains("The maximum fitting helix diameter is 5.000 mm.")
                 }),
                 "{:?}",
                 result.diagnostics
@@ -1489,9 +1525,81 @@ mod tests {
     }
 
     #[test]
+    fn pocket_helix_shrinks_to_fit_without_going_below_the_minimum() {
+        for adaptive in [false, true] {
+            let result = narrow_helix_pocket(2.85, Some(3.0), adaptive);
+            assert!(!result.has_errors(), "{:?}", result.diagnostics);
+            result.program.validate().unwrap();
+            let diameter = result.program.steps().iter().find_map(|step| match step {
+                Step::Arc {
+                    center, end, tag, ..
+                } if tag.kind == MoveKind::Plunge => {
+                    Some(2.0 * (end.x - center.x).hypot(end.y - center.y))
+                }
+                _ => None,
+            });
+            assert!((diameter.expect("the entry is a helix") - 5.0).abs() < 1e-7);
+            assert!(narrow_helix_pocket(2.85, Some(5.1), adaptive).has_errors());
+        }
+    }
+
+    #[test]
+    fn concentric_pocket_uses_one_helix_above_the_entry_surface_per_depth() {
+        let mut op = narrow_helix_operation(2.85, false);
+        op.boundary = Contour::new(vec![
+            Point::new(10.0, -10.0),
+            Point::new(40.0, -10.0),
+            Point::new(40.0, 10.0),
+            Point::new(10.0, 10.0),
+        ]);
+        op.depth = 6.0;
+        op.finishing.enabled = false;
+        op.maximum_stepover = Some(5.7);
+        op.clear.stepdown = 15.0;
+        op.clear.lift_height = 0.2;
+        op.clear.keep_tool_down = false;
+        op.clear.plunge = Plunge::Helix {
+            radius: 2.85,
+            pitch: 1.0,
+            ramp_clearance: None,
+        };
+        let env = JobEnv {
+            heights: Heights::new(20.0, 5.0, 0.0),
+            tools: &tools(6.0),
+            stock: None,
+            spindle: cam_cldata::SpindleDir::Cw,
+        };
+        for (override_height, expected) in [(None, 15.75), (Some(1.5), 1.5), (Some(25.0), 20.0)] {
+            let mut op = op.clone();
+            if let Some(height) = override_height {
+                op.clear.plunge.set_ramp_clearance(height);
+            }
+            let result = PocketStrategy::new(op).compute(&env, &CancelToken::new());
+            assert!(!result.has_errors(), "{:?}", result.diagnostics);
+            result.program.validate().unwrap();
+            let starts: Vec<_> = result
+                .program
+                .steps()
+                .windows(2)
+                .filter_map(|steps| match steps {
+                    [Step::Rapid { to, .. }, Step::Arc { tag, .. }]
+                        if tag.kind == MoveKind::Plunge =>
+                    {
+                        Some(to.z)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts.len(), 1, "{starts:?}");
+            assert!((starts[0] - expected).abs() < 1e-9, "{starts:?}");
+        }
+    }
+
+    #[test]
     fn tool_too_large_for_pocket_errors() {
         let op = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -1560,6 +1668,7 @@ mod tests {
         let run = |overlap: f64| {
             let mut op = PocketOp {
                 maximum_stepover: None,
+                minimum_helix_diameter: None,
                 parameter_expressions: Default::default(),
                 wrap: None,
                 additional_regions: Vec::new(),
@@ -1620,6 +1729,7 @@ mod tests {
         let run = |offset: f64| {
             let op = PocketOp {
                 maximum_stepover: None,
+                minimum_helix_diameter: None,
                 parameter_expressions: Default::default(),
                 wrap: None,
                 additional_regions: Vec::new(),
@@ -1696,6 +1806,7 @@ mod tests {
     fn leaded_op(islands: Vec<Contour>) -> PocketOp {
         PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -2464,6 +2575,7 @@ mod tests {
         // `frontadvance::CERT_ENGAGEMENT_SLACK`.
         let op = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -2623,6 +2735,7 @@ mod tests {
         // multiple rings that put the wall ring on the leaded path in the first place.
         let small = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),

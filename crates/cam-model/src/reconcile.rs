@@ -488,6 +488,8 @@ mod tests {
             height_settings: Default::default(),
             stock_to_leave: Default::default(),
             tool_change_height: None,
+            tool_change_machine_managed: false,
+            tool_change_height_absolute: false,
         };
         let shop = [t(4, 12.0, ToolKind::EndMill)]; // ⌀12 is shop #4
         let rep = reconcile_tool_numbers(&mut setup, &shop);

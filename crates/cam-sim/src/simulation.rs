@@ -161,7 +161,7 @@ impl State {
         use cam_cldata::MoveKind;
         let reposition = matches!(
             tag.kind,
-            MoveKind::Link | MoveKind::Retract | MoveKind::Traverse
+            MoveKind::Link | MoveKind::Retract | MoveKind::Traverse | MoveKind::Resume
         );
         let contact = if let Some(body) = self.thread_body {
             let axial_descent = (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-9 && b[2] < a[2] - 1e-9;

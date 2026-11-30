@@ -519,9 +519,10 @@ pub(crate) fn create_operation(
             .map(|r| r.outer().clone())
             .ok_or_else(|| "No resolved boundary".to_string())
     };
-    let op = match kind {
+    let mut op = match kind {
         OpKind::Pocket => Operation::Pocket(PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: resolved.regions.iter().skip(1).cloned().collect(),
@@ -851,6 +852,9 @@ pub(crate) fn create_operation(
             },
         }),
     };
+    if let Operation::Pocket(pocket) = &mut op {
+        pocket.set_default_helix();
+    }
     if binding.recipe == ExtractionRecipe::PocketBoundary {
         binding.heights.bottom = binding.heights.top - depth;
     } else if surface_recipe(&binding.recipe) {

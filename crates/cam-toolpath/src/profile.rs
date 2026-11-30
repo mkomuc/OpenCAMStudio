@@ -154,6 +154,27 @@ impl Strategy for ProfileStrategy {
 }
 impl ProfileStrategy {
     fn compute_resolved(&self, env: &JobEnv, cancel: &CancelToken) -> StrategyResult {
+        let plunge = self.op.plunge.with_default_ramp_clearance(
+            self.op.stepdown,
+            env.heights.top_of_stock + self.op.depth,
+        );
+        if let Err(message) = plunge.validate_ramp_clearance() {
+            return StrategyResult {
+                diagnostics: vec![Diagnostic::error(message)],
+                ..Default::default()
+            };
+        }
+        if matches!(
+            self.op.plunge,
+            Plunge::Helix {
+                ramp_clearance: None,
+                ..
+            }
+        ) {
+            let mut op = self.op.clone();
+            op.plunge = plunge;
+            return Self::new(op).compute_resolved(env, cancel);
+        }
         // Preserve a closed profile's stored overlap when its selection changes
         // to open paths, but never apply it to those paths. Mixed selections
         // remain subject to validation because closed paths could use overlap.
@@ -909,10 +930,11 @@ fn open_profile(
             to: Point3::new(entry.x, entry.y, env.heights.clearance),
             tag: Tag::new(op.id, MoveKind::Link),
         });
+        let entry_z = crate::emit::helix_start(op.plunge, previous, &env.heights);
         crate::emit::descend_to(
             &mut program,
             entry,
-            previous.max(z),
+            entry_z.max(z),
             &env.heights,
             op.feed,
             op.id,
@@ -933,7 +955,7 @@ fn open_profile(
                 entry,
                 tin,
                 normal(tin),
-                previous,
+                entry_z,
                 z,
                 op.plunge,
                 op.plunge_feed,
@@ -1350,10 +1372,13 @@ fn emit_loop_rich(
         //
         // A ramp stops at the top of material and feeds from there; every other plunge
         // style still comes down to `prev_z` and descends from it, unchanged.
+        let entry_plunge = plunge_guard.as_ref().map_or(Plunge::Straight, |guard| {
+            crate::leads::guard_plunge(guard, entry, out, op.plunge)
+        });
         let arrive_at = match &ramp {
             // The top of the ramp, which for a lead-in sits *above* the material.
             Some((_, _, top)) => top.max(z),
-            None => prev_z,
+            None => crate::emit::helix_start(entry_plunge, prev_z, h),
         };
         if i == 0 || repositions {
             prog.push(Step::Rapid {
@@ -1361,6 +1386,11 @@ fn emit_loop_rich(
                 tag: link,
             });
             crate::emit::descend_to(prog, entry, arrive_at, h, op.feed, op.id);
+        } else if arrive_at > prev_z {
+            prog.push(Step::Rapid {
+                to: Point3::new(entry.x, entry.y, arrive_at),
+                tag: link,
+            });
         }
 
         if let Some((path, _, top)) = &ramp {
@@ -1389,11 +1419,9 @@ fn emit_loop_rich(
                 entry,
                 tan_in,
                 out,
-                prev_z,
+                arrive_at,
                 z,
-                plunge_guard.as_ref().map_or(Plunge::Straight, |guard| {
-                    crate::leads::guard_plunge(guard, entry, out, op.plunge)
-                }),
+                entry_plunge,
                 op.plunge_feed,
                 op.entry_feeds.ramp(op.feed),
                 plunge_tag,
@@ -1950,7 +1978,7 @@ pub(crate) fn emit_plunge(
     }
     match plunge {
         Plunge::Straight => straight(prog),
-        Plunge::Helix { radius, pitch } if radius > 0.0 && pitch > 0.0 => {
+        Plunge::Helix { radius, pitch, .. } if radius > 0.0 && pitch > 0.0 => {
             let turns = (dz / pitch).ceil().max(1.0) as usize;
             let centre = Point::new(p.x + out.0 * radius, p.y + out.1 * radius);
             let opp = Point::new(2.0 * centre.x - p.x, 2.0 * centre.y - p.y);
@@ -2592,6 +2620,7 @@ mod tests {
             Plunge::Helix {
                 radius: 2.0,
                 pitch: 1.0,
+                ramp_clearance: Some(0.0),
             },
             Plunge::ZigZag {
                 length: 3.0,
@@ -2754,6 +2783,7 @@ mod tests {
             Plunge::Helix {
                 radius: 0.0,
                 pitch: 1.0,
+                ramp_clearance: Some(0.0),
             },
             100.0,
             300.0,

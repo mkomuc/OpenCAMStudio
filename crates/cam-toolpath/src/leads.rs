@@ -20,7 +20,7 @@ pub(crate) fn guard_plunge(
     out: (f64, f64),
     plunge: Plunge,
 ) -> Plunge {
-    let Plunge::Helix { radius, pitch } = plunge else {
+    let Plunge::Helix { radius, pitch, .. } = plunge else {
         return plunge;
     };
     if radius <= 0.0 || pitch <= 0.0 {
@@ -305,6 +305,7 @@ mod plunge_tests {
         let helix = Plunge::Helix {
             radius: 1.5,
             pitch: 0.5,
+            ramp_clearance: Some(0.0),
         };
         let island =
             Polygon::with_holes(outer.clone(), vec![rectangle(0.95, 0.95, 1.15, 1.15)]).unwrap();

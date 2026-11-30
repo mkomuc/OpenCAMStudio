@@ -33,7 +33,7 @@ pub(super) struct ForceTrace {
 fn cutting_tag(tag: Tag) -> bool {
     !matches!(
         tag.kind,
-        MoveKind::Link | MoveKind::Retract | MoveKind::Traverse
+        MoveKind::Link | MoveKind::Retract | MoveKind::Traverse | MoveKind::Resume
     )
 }
 

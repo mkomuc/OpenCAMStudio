@@ -564,6 +564,7 @@ impl AppController {
                 setup.origin,
                 setup.origin_index,
                 setup.tool_change_height,
+                setup.tool_change_machine_managed,
                 self.defaults,
                 models,
                 &document.geometry.drawing_regions,
@@ -635,6 +636,9 @@ impl AppController {
                     bytes.extend_from_slice(&cam_geometry3d::POCKET_FLOOR_REVISION.to_le_bytes());
                 }
                 if let Some(revision) = cam_toolpath::concentric_clearing_revision(op) {
+                    bytes.extend_from_slice(&revision.to_le_bytes());
+                }
+                if let Some(revision) = cam_toolpath::helix_entry_revision(op) {
                     bytes.extend_from_slice(&revision.to_le_bytes());
                 }
                 let revision = cam_toolpath::cutter_verification_revision(op);

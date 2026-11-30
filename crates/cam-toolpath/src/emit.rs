@@ -4,7 +4,26 @@
 use cam_cldata::ArcDir;
 use cam_cldata::{MoveKind, Point3, Program, Step, Tag};
 use cam_geo::{fit_arcs, PathSeg, Point};
-use cam_model::Heights;
+use cam_model::{Heights, Plunge};
+
+/// Helices start above the material (or the previous cut floor).
+/// Other entries retain their original approach height.
+pub(crate) fn helix_start(plunge: Plunge, from_z: f64, h: &Heights) -> f64 {
+    plunge.ramp_clearance().map_or(from_z, |offset| {
+        (from_z.min(h.top_of_stock) + offset).min(h.clearance)
+    })
+}
+
+pub(crate) fn validate_helix_drop(plunge: Plunge, max_drop: f64) -> Result<(), String> {
+    if let Plunge::Helix { pitch, .. } = plunge {
+        if pitch > 0.0 && 2.0 * (max_drop / pitch).ceil() > cam_model::MAX_PROFILE_MOVES as f64 {
+            return Err(
+                "Helix motion budget exceeded; increase pitch or reduce ramp clearance".into(),
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Tolerance for recognising arcs in flattened offset loops (mm).
 pub(crate) const ARCFIT_TOL: f64 = cam_model::DEFAULT_ARC_FIT_TOLERANCE;

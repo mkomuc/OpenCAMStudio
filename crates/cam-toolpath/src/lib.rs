@@ -56,7 +56,8 @@ use cam_model::{Heights, Tool};
 
 pub use adaptive_strategy::AdaptiveStrategy;
 pub use cache::{
-    concentric_clearing_revision, cutter_verification_revision, CacheStats, OperationCache,
+    concentric_clearing_revision, cutter_verification_revision, helix_entry_revision, CacheStats,
+    OperationCache,
 };
 pub use carve::{carve_shape, CarveShape, CarveStrategy};
 pub use chamfer::ChamferStrategy;

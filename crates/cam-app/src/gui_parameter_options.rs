@@ -565,12 +565,12 @@ mod tests {
         let path = scratch.file("settings.json");
 
         let _ = app.update(Message::PocketAdaptiveToggled(true));
-        let _ = app.update(Message::PlungeKindChanged(PlungeKind::Helix));
+        let _ = app.update(Message::PlungeKindChanged(PlungeKind::Ramp));
         let adaptive = ADAPTIVE_POCKET.selection(&true, "On".into(), &[false, true]);
-        let plunge = PLUNGE.selection(&PlungeKind::Helix, "Helix".into(), &PlungeKind::ALL);
+        let plunge = PLUNGE.selection(&PlungeKind::Ramp, "Ramp".into(), &PlungeKind::ALL);
         for (option, system) in [
             (&adaptive, encode(&false)),
-            (&plunge, encode(&PlungeKind::Straight)),
+            (&plunge, encode(&PlungeKind::Helix)),
         ] {
             app.save_option_default(option, |app, settings| {
                 app.save_preferences_to(settings, &path)

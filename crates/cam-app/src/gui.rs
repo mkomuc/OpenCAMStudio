@@ -995,6 +995,7 @@ impl PlungeKind {
             PlungeKind::Helix => Plunge::Helix {
                 radius: 2.0,
                 pitch: 1.0,
+                ramp_clearance: None,
             },
             PlungeKind::ZigZag => Plunge::ZigZag {
                 length: 5.0,
@@ -1489,6 +1490,10 @@ enum Field {
     PlungeA,
     /// Plunge parameter B: zig-zag length, or helix pitch.
     PlungeB,
+    HelixDiameter,
+    MinimumHelixDiameter,
+    RampClearance,
+    ClearRampClearance,
     /// Carve: radial spacing of the carve rings (mm); 0 = auto.
     RingStep,
     /// Carve clearing pass: max depth per pass (mm); 0 = full depth in one.
@@ -1673,6 +1678,10 @@ impl Field {
             // angle, a helix's a radius — never both).
             Field::PlungeA => "Plunge parameter 1",
             Field::PlungeB => "Plunge parameter 2",
+            Field::HelixDiameter => "Helix diameter (mm)",
+            Field::MinimumHelixDiameter => "Minimum helix diameter (mm)",
+            Field::RampClearance => "Ramp clearance height (mm)",
+            Field::ClearRampClearance => "Clearing ramp clearance height (mm)",
         }
     }
 
@@ -1725,11 +1734,8 @@ impl Field {
                  Clearance for speed, but still above any uncut material."
             }
             Field::ToolChangeHeight => {
-                "Z relative to the base workpiece origin that the tool lifts to before \
-                 a tool change (M6) or a manual reorientation \
-                 (M00) — above the Clearance plane, so the changer or your hands have room. \
-                 Defaults to the top of the machine's Z travel; set it lower only if you \
-                 have a reason."
+                "The Z height used before a tool change (M6) or a manual reorientation (M00). \
+                 Set it at or above every operation's clearance plane."
             }
             Field::TopOfStock => {
                 "Absolute Z of the top surface of the raw material. Cutting depths are \
@@ -1990,6 +1996,9 @@ impl Field {
             // quantity the chosen style actually uses. Deliberately does not enumerate
             // "angle or radius": that positional wording is what the kind-aware labels and
             // tooltips exist to replace.
+            Field::HelixDiameter => "Preferred diameter of the circle traced by the tool centre during a helical entry.",
+            Field::MinimumHelixDiameter => "Smallest diameter the planner may use when the preferred helix does not fit. Zero allows any positive diameter that fits.",
+            Field::RampClearance | Field::ClearRampClearance => "Vertical distance above the entry surface where the helix starts, limited by operation clearance. Defaults to 1.05 times the maximum stepdown.",
             Field::PlungeA | Field::PlungeB => {
                 "A parameter of the plunge style chosen below. Pick a style and this box \
                  is labelled with the quantity it takes."
@@ -2191,7 +2200,7 @@ fn plunge_params(plunge: Plunge) -> (f64, f64) {
     match plunge {
         Plunge::Straight => (0.0, 0.0),
         Plunge::Ramp { angle_deg } => (angle_deg, 0.0),
-        Plunge::Helix { radius, pitch } => (radius, pitch),
+        Plunge::Helix { radius, pitch, .. } => (radius, pitch),
         Plunge::ZigZag { length, angle_deg } => (angle_deg, length),
     }
 }
@@ -2214,9 +2223,10 @@ fn set_plunge_params(plunge: Plunge, a: f64, b: f64) -> Plunge {
     match plunge {
         Plunge::Straight => Plunge::Straight,
         Plunge::Ramp { .. } => Plunge::Ramp { angle_deg: a },
-        Plunge::Helix { .. } => Plunge::Helix {
+        Plunge::Helix { ramp_clearance, .. } => Plunge::Helix {
             radius: a,
             pitch: b,
+            ramp_clearance,
         },
         Plunge::ZigZag { .. } => Plunge::ZigZag {
             angle_deg: a,
@@ -2669,6 +2679,7 @@ fn is_clear_field(field: Field) -> bool {
             | Field::ClearLeadOutSize
             | Field::ClearPlungeA
             | Field::ClearPlungeB
+            | Field::ClearRampClearance
     )
 }
 
@@ -3043,7 +3054,9 @@ enum Message {
     SetupUseModelOrigin(u64),
     SetupOriginChanged(usize, String),
     SetupWorkOffsetChanged(String),
+    SetupToolChangeMachineManaged(bool),
     SetupToolChangeAutomatic(bool),
+    SetupToolChangeAbsolute(bool),
     SetupToolChangeHeightChanged(String),
     SetupModelPick,
     SetupFixturePick,
@@ -5584,6 +5597,20 @@ impl App {
                     draft.origin_index = v;
                 }
             }
+            Message::SetupToolChangeMachineManaged(managed) => {
+                if let Some(draft) = &mut self.setup_draft {
+                    if let Some(height) = self
+                        .setup_values
+                        .remove(&41)
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .filter(|height| height.is_finite())
+                    {
+                        draft.tool_change_height =
+                            Some(height + draft.tool_change_height_input_offset());
+                    }
+                    draft.tool_change_machine_managed = managed;
+                }
+            }
             Message::SetupToolChangeAutomatic(automatic) => {
                 self.setup_values.remove(&41);
                 if let Some(draft) = &mut self.setup_draft {
@@ -5597,11 +5624,27 @@ impl App {
                         };
                 }
             }
+            Message::SetupToolChangeAbsolute(absolute) => {
+                if let Some(draft) = &mut self.setup_draft {
+                    if let Some(height) = self
+                        .setup_values
+                        .get(&41)
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .filter(|height| height.is_finite())
+                    {
+                        draft.tool_change_height =
+                            Some(height + draft.tool_change_height_input_offset());
+                        self.setup_values.remove(&41);
+                    }
+                    draft.tool_change_height_absolute = absolute;
+                }
+            }
             Message::SetupToolChangeHeightChanged(value) => {
                 self.setup_values.insert(41, value.clone());
                 if let (Some(draft), Ok(v)) = (&mut self.setup_draft, value.trim().parse::<f64>()) {
                     if v.is_finite() {
-                        draft.tool_change_height = Some(v + draft.origin[2]);
+                        draft.tool_change_height =
+                            Some(v + draft.tool_change_height_input_offset());
                     }
                 }
             }
@@ -6309,9 +6352,11 @@ impl App {
                 }
                 if let Some(mut draft) = self.setup_draft.clone() {
                     if let Some(value) = self.setup_values.get(&41) {
-                        // Interpret the edited WCS Z against the final draft datum.
-                        draft.tool_change_height =
-                            Some(value.trim().parse::<f64>().unwrap() + draft.origin[2]);
+                        // Use the final draft datum when interpreting a WCS entry.
+                        draft.tool_change_height = Some(
+                            value.trim().parse::<f64>().unwrap()
+                                + draft.tool_change_height_input_offset(),
+                        );
                     }
                     match self.controller.apply_setup_settings(draft) {
                         Ok(()) => {
@@ -8756,14 +8801,49 @@ impl App {
                 self.refresh_operation_fields();
             }
             Message::PlungeKindChanged(kind) => {
+                let mut pocket_changed = false;
                 self.edit_operation_draft(|op| match op {
-                    Operation::Profile(p) => p.plunge = kind.to_plunge(),
-                    Operation::Pocket(p) => p.clear.plunge = kind.to_plunge(),
+                    Operation::Profile(p) if PlungeKind::of(p.plunge) != kind => {
+                        p.plunge = kind.to_plunge()
+                    }
+                    Operation::Pocket(p) if PlungeKind::of(p.clear.plunge) != kind => {
+                        use cam_model::OperationParameter as Parameter;
+                        for parameter in [
+                            Parameter::PlungeA,
+                            Parameter::PlungeB,
+                            Parameter::HelixDiameter,
+                            Parameter::MinimumHelixDiameter,
+                            Parameter::RampClearance,
+                        ] {
+                            p.parameter_expressions.remove(&parameter);
+                        }
+                        p.minimum_helix_diameter = None;
+                        if kind == PlungeKind::Helix {
+                            p.set_default_helix();
+                        } else {
+                            p.clear.plunge = kind.to_plunge();
+                        }
+                        pocket_changed = true;
+                    }
                     // The V-bit's own entry — `CarveClearPlungeChanged` is the clearing
                     // pass's, and the two must not be crossed.
-                    Operation::Carve(c) => c.plunge = kind.to_plunge(),
+                    Operation::Carve(c) if PlungeKind::of(c.plunge) != kind => {
+                        c.plunge = kind.to_plunge()
+                    }
                     _ => {}
                 });
+                if pocket_changed {
+                    for field in [
+                        Field::PlungeA,
+                        Field::PlungeB,
+                        Field::HelixDiameter,
+                        Field::MinimumHelixDiameter,
+                        Field::RampClearance,
+                    ] {
+                        self.fields.remove(&field);
+                        self.creation_edited_fields.remove(&field);
+                    }
+                }
                 self.refresh_operation_fields();
             }
             Message::FaceDirectionChanged(axis) => {
@@ -9147,7 +9227,9 @@ impl App {
                 self.edit_operation_draft(|op| {
                     if let Operation::Carve(c) = op {
                         if let Some(cl) = &mut c.clear {
-                            cl.params.plunge = kind.to_plunge();
+                            if PlungeKind::of(cl.params.plunge) != kind {
+                                cl.params.plunge = kind.to_plunge();
+                            }
                         }
                     }
                 });
@@ -11158,7 +11240,7 @@ impl App {
             // machine-Z-travel default the planner would resolve.
             Field::ToolChangeHeight => Some(
                 setup.resolved_tool_change_height(self.controller.machine().envelope.max.z)
-                    - setup.origin[2],
+                    - setup.tool_change_height_input_offset(),
             ),
             Field::OriginX => Some(
                 self.controller
@@ -11458,7 +11540,7 @@ impl App {
         match self.controller.selection() {
             Selection::Setup => self.controller.edit_setup(|s| {
                 if let Some(&v) = parsed.get(&Field::ToolChangeHeight) {
-                    s.tool_change_height = Some(v + s.origin[2]);
+                    s.tool_change_height = Some(v + s.tool_change_height_input_offset());
                 }
             }),
             Selection::Machine => self.controller.edit_machine(|m| {
@@ -14179,6 +14261,9 @@ fn op_kind(op: &Operation) -> &'static str {
 
 /// Read an operation's value for a given field, if the op has it.
 fn op_field(op: &Operation, field: Field) -> Option<f64> {
+    if matches!(field, Field::RampClearance | Field::ClearRampClearance) {
+        return parameter_expressions::parameter(field)?.value(op);
+    }
     if let Field::Wrap(number) = field {
         return op.rotary_wrap().map(|w| number.get(w));
     }
@@ -14273,6 +14358,9 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
         (Operation::Pocket(o), Field::Engagement) => Some(o.clear.clearing.engagement),
         (Operation::Pocket(o), Field::PlungeA) => Some(plunge_params(o.clear.plunge).0),
         (Operation::Pocket(o), Field::PlungeB) => Some(plunge_params(o.clear.plunge).1),
+        (Operation::Pocket(_), Field::HelixDiameter | Field::MinimumHelixDiameter) => {
+            parameter_expressions::parameter(field)?.value(op)
+        }
         (Operation::Face(o), Field::FaceStartOffset) => Some(o.start_offset),
         (Operation::Face(o), Field::Depth) => Some(o.depth),
         (Operation::Face(o), Field::Stepdown) => Some(o.stepdown),
@@ -14516,9 +14604,17 @@ fn apply_op_fields(op: &mut Operation, parsed: &BTreeMap<Field, f64>) {
                 o.clear.lead_out = set_lead_size(o.clear.lead_out, v);
             }
             let (a, b) = plunge_params(o.clear.plunge);
-            let a = get(Field::PlungeA).unwrap_or(a);
+            let a = get(Field::HelixDiameter)
+                .map(|diameter| diameter / 2.0)
+                .or_else(|| get(Field::PlungeA))
+                .unwrap_or(a);
             let b = get(Field::PlungeB).unwrap_or(b);
             o.clear.plunge = set_plunge_params(o.clear.plunge, a, b);
+            if let Some(minimum) = get(Field::MinimumHelixDiameter) {
+                if o.minimum_helix_diameter.is_some() || minimum != a * 2.0 {
+                    o.minimum_helix_diameter = Some(minimum);
+                }
+            }
         }
         Operation::Face(o) => {
             for (size, sweep, lead) in [
@@ -14901,6 +14997,15 @@ fn apply_op_fields(op: &mut Operation, parsed: &BTreeMap<Field, f64>) {
             let a = get(Field::PlungeA).unwrap_or(a);
             let b = get(Field::PlungeB).unwrap_or(b);
             o.plunge = set_plunge_params(o.plunge, a, b);
+        }
+    }
+    for field in [Field::RampClearance, Field::ClearRampClearance] {
+        if let (Some(value), Some(parameter)) =
+            (get(field), parameter_expressions::parameter(field))
+        {
+            if parameter.value(op).is_some_and(|current| current != value) {
+                parameter.set_source(op, &value.to_string());
+            }
         }
     }
 }
@@ -18606,6 +18711,7 @@ mod multi_setup_draft_tests {
     fn setup_tool_change_editor_applies_wcs_height_and_restores_automatic_default() {
         let mut app = blank_app();
         let original = app.controller.inspection_setup().clone();
+        send(&mut app, Message::SetupToolChangeMachineManaged(false));
         send(&mut app, Message::SetupToolChangeAutomatic(false));
         send(&mut app, Message::SetupToolChangeHeightChanged("60".into()));
         send(&mut app, Message::SetupOriginChanged(2, "12".into()));
@@ -18645,6 +18751,37 @@ mod multi_setup_draft_tests {
         let setup = app.controller.inspection_setup();
         assert_eq!(setup.tool_change_height, None);
         assert_eq!(setup.resolved_tool_change_height(50.), 62.);
+    }
+
+    #[test]
+    fn tool_change_absolute_entry_keeps_its_height_when_the_origin_moves() {
+        let mut app = blank_app();
+        send(&mut app, Message::SetupToolChangeMachineManaged(false));
+        send(&mut app, Message::SetupOriginChanged(2, "12".into()));
+        send(&mut app, Message::SetupToolChangeAutomatic(false));
+        send(&mut app, Message::SetupToolChangeHeightChanged("60".into()));
+        send(&mut app, Message::SetupToolChangeAbsolute(true));
+        assert_eq!(
+            app.setup_draft.as_ref().unwrap().tool_change_height,
+            Some(72.)
+        );
+        assert!(!app.setup_values.contains_key(&41));
+
+        send(&mut app, Message::SetupToolChangeHeightChanged("65".into()));
+        send(&mut app, Message::SetupOriginChanged(2, "20".into()));
+        send(&mut app, Message::SetupCommit);
+        let setup = app.controller.inspection_setup();
+        assert!(setup.tool_change_height_absolute);
+        assert_eq!(setup.tool_change_height, Some(65.));
+
+        app.begin_setup_draft();
+        send(&mut app, Message::SetupToolChangeMachineManaged(true));
+        send(&mut app, Message::SetupCommit);
+        let setup = app.controller.inspection_setup();
+        assert!(setup.tool_change_machine_managed);
+        let saved = serde_json::to_string(setup).unwrap();
+        let reopened: cam_model::Setup = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reopened, *setup);
     }
 
     #[test]
@@ -19389,6 +19526,7 @@ mod inspector_field_tests {
                 plunge: Plunge::Helix {
                     radius: 1.0,
                     pitch: 0.5,
+                    ramp_clearance: None,
                 },
                 ..Default::default()
             },
@@ -19426,7 +19564,8 @@ mod inspector_field_tests {
             c.clear.expect("the clearing pass").params.plunge,
             Plunge::Helix {
                 radius: 1.0,
-                pitch: 0.5
+                pitch: 0.5,
+                ramp_clearance: None
             },
             "editing the V-bit's plunge moved the clearing pass's"
         );

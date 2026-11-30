@@ -145,6 +145,14 @@ pub(crate) fn clear_validated(
             "Lift height must be finite and nonnegative".into(),
         ));
     }
+    if let Some(lowest) = levels.iter().copied().reduce(f64::min) {
+        let start = crate::emit::helix_start(
+            job.plunge,
+            heights.retract.max(heights.top_of_stock),
+            heights,
+        );
+        crate::emit::validate_helix_drop(job.plunge, start - lowest).map_err(RingsError::Limit)?;
+    }
     let prefer_stay_down = tool_3d.is_some();
     let flat_floor = tool_3d.is_some_and(|tool| {
         matches!(
@@ -723,11 +731,13 @@ fn emit_adaptive_moves_with_travel(
                 None,
             )?;
         } else {
+            let entry_plunge = crate::leads::guard_plunge(job.guard, start, out, job.plunge);
+            let entry_z = crate::emit::helix_start(entry_plunge, from_z, h);
             prog.push(Step::Rapid {
                 to: Point3::new(start.x, start.y, h.clearance),
                 tag: link,
             });
-            crate::emit::descend_to(prog, start, from_z, h, job.feed, job.id);
+            crate::emit::descend_to(prog, start, entry_z, h, job.feed, job.id);
             // A steered clearing path is **open**: it never returns to its entry, so a
             // one-way contour ramp would strand the wedge it leaves. Here the ramp runs
             // forward along the path and retraces it at depth — still along the toolpath,
@@ -751,9 +761,9 @@ fn emit_adaptive_moves_with_travel(
                     start,
                     tan,
                     out,
-                    from_z,
+                    entry_z,
                     z,
-                    crate::leads::guard_plunge(job.guard, start, out, job.plunge),
+                    entry_plunge,
                     job.plunge_feed,
                     job.entry_feeds.ramp(job.feed),
                     plunge_tag,
@@ -1572,6 +1582,7 @@ mod tests {
         let (helix_arcs, helix_drops) = plunges(Plunge::Helix {
             radius: 1.0,
             pitch: 0.5,
+            ramp_clearance: Some(0.0),
         });
         assert!(helix_arcs > 0, "a helix plunge must emit arcs");
         assert_eq!(
@@ -1603,6 +1614,7 @@ mod tests {
             job.plunge = Plunge::Helix {
                 radius: 2.0,
                 pitch: 0.5,
+                ramp_clearance: Some(0.0),
             };
             job.lead_in = Lead::Arc { radius: 1.0 }; // hold it on the concentric path
             let mut prog = Program::new();
@@ -1665,6 +1677,7 @@ mod tests {
         job.plunge = Plunge::Helix {
             radius: 1.0,
             pitch: 0.5,
+            ramp_clearance: Some(0.0),
         };
         let mut prog = Program::new();
         let Ok(n) = clear(

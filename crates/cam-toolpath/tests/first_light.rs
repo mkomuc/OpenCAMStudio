@@ -142,6 +142,8 @@ fn document() -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 
@@ -837,6 +839,7 @@ fn arc_lead_and_helix_plunge_post_to_helical_gcode() {
         plunge: Plunge::Helix {
             radius: 2.0,
             pitch: 1.0,
+            ramp_clearance: Some(0.0),
         },
     };
     let tool = Tool {
@@ -874,6 +877,8 @@ fn arc_lead_and_helix_plunge_post_to_helical_gcode() {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     });
 
     let cam_toolpath::JobResult {
@@ -1035,6 +1040,8 @@ fn carve_document(clear_tool: Option<u32>, trailing_tool: Option<u32>) -> Docume
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 

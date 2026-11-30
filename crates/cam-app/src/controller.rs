@@ -2524,8 +2524,9 @@ impl AppController {
                     .iter()
                     .map(|l| self.loop_contour(*l).cloned())
                     .collect::<Option<Vec<_>>>()?;
-                Operation::Pocket(PocketOp {
+                let mut pocket = PocketOp {
                     maximum_stepover: None,
+                    minimum_helix_diameter: None,
                     parameter_expressions: Default::default(),
                     wrap: None,
                     additional_regions: Vec::new(),
@@ -2560,7 +2561,9 @@ impl AppController {
                         lead_in: Lead::Arc { radius: 0.6 },
                         lead_out: Lead::Arc { radius: 0.6 },
                     },
-                })
+                };
+                pocket.set_default_helix();
+                Operation::Pocket(pocket)
             }
             OpKind::Drill => Operation::Drill(DrillOp {
                 cycle: Default::default(),
@@ -3145,8 +3148,9 @@ impl AppController {
                             feed: p.plunge_feed,
                         }));
                     } else {
-                        operations.push(Operation::Pocket(PocketOp {
+                        let mut pocket = PocketOp {
                             maximum_stepover: None,
+                            minimum_helix_diameter: None,
                             parameter_expressions: Default::default(),
                             wrap: None,
                             additional_regions: Vec::new(),
@@ -3181,7 +3185,9 @@ impl AppController {
                                 lead_in: Lead::Arc { radius: 0.6 },
                                 lead_out: Lead::Arc { radius: 0.6 },
                             },
-                        }));
+                        };
+                        pocket.set_default_helix();
+                        operations.push(Operation::Pocket(pocket));
                     }
                     id += 1;
                 }
@@ -3210,6 +3216,8 @@ impl AppController {
             height_settings: Default::default(),
             stock_to_leave: Default::default(),
             tool_change_height: None,
+            tool_change_machine_managed: true,
+            tool_change_height_absolute: false,
         })
     }
 
@@ -3709,6 +3717,8 @@ fn default_setup(p: &JobParams) -> Setup {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: true,
+        tool_change_height_absolute: false,
     }
 }
 
@@ -4004,6 +4014,7 @@ mod tests {
             outcome.diagnostics
         );
         assert!(!outcome.program.is_empty());
+        assert!(outcome.collisions.is_empty(), "{:?}", outcome.collisions);
         assert!(
             !outcome.scene.strips.is_empty(),
             "scene should have geometry"
@@ -4393,6 +4404,7 @@ mod tests {
         assert!(app.setups().is_empty());
         app.open_dxf(PART_DXF, "part.dxf").unwrap();
         assert_eq!(app.document().setup().stock, default_stock());
+        assert!(app.document().setup().tool_change_machine_managed);
         app.edit_stock(|stock| {
             *stock = Stock::FixedBox {
                 size: [100.0; 3],
@@ -4411,6 +4423,7 @@ mod tests {
         assert!(app.setups().is_empty());
         app.add_setup();
         assert_eq!(app.document().setup().stock, default_stock());
+        assert!(app.document().setup().tool_change_machine_managed);
     }
 
     #[test]
@@ -4606,6 +4619,29 @@ mod tests {
         match app.selected_operation() {
             Some(Operation::Pocket(o)) => {
                 assert!(o.islands.is_empty(), "no islands by default");
+                assert!(matches!(o.clear.plunge, Plunge::Helix { pitch: 1.0, .. }));
+                use cam_model::OperationParameter::{HelixDiameter, MinimumHelixDiameter};
+                let operation = app.selected_operation().unwrap();
+                let mut tool = app
+                    .setup()
+                    .tools
+                    .iter()
+                    .find(|t| t.number == o.tool)
+                    .unwrap()
+                    .clone();
+                tool.diameter = 6.;
+                for (kind, diameters) in [
+                    (ToolKind::EndMill, [5.7, 3.0]),
+                    (ToolKind::BullNose { corner_radius: 1.0 }, [3.8, 2.0]),
+                    (ToolKind::BallMill, [1.5, 1.5]),
+                ] {
+                    tool.kind = kind;
+                    let values = operation
+                        .evaluate_parameter_sources(Some(&tool), &Default::default())
+                        .unwrap();
+                    assert!((values[&HelixDiameter] - diameters[0]).abs() < 1e-9);
+                    assert!((values[&MinimumHelixDiameter] - diameters[1]).abs() < 1e-9);
+                }
                 assert_eq!(o.clear.lift_height, 0.2);
                 assert_eq!(o.clear.lead_in, Lead::Arc { radius: 0.6 });
                 assert_eq!(o.clear.lead_out, Lead::Arc { radius: 0.6 });
@@ -5331,6 +5367,7 @@ mod tests {
         let mut app = AppController::new(machine());
         app.open_dxf(PART_DXF, "part.dxf").unwrap();
         app.edit_tool(0, |t| t.length = 55.0);
+        app.edit_setup(|setup| setup.tool_change_machine_managed = false);
         let doc_before = app.document().clone();
         let regions_before = app.regions().to_vec();
 

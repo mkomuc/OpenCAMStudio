@@ -340,9 +340,8 @@ says so:
 > (300×200×100 mm), and built for the Okuma post; yours is grbl. Your own machine and
 > post are unchanged — check it fits before cutting.
 
-Nothing is said when they match. One consequence worth expecting rather than reporting:
-the tool-change height falls back to the machine's maximum Z, so opening a shared job on
-a different machine legitimately changes the height of its lifts.
+Nothing is said when they match. If a setup uses **Use machine maximum Z**, opening
+it on a different machine can change the height of its tool-change lifts.
 
 - **Tool Library pane** (replaces Project while the Tools tab is active): every
   library tool, in two views — **Ordered** (by number, `T1: ⌀6 …`) or **Grouped**
@@ -562,7 +561,8 @@ things worth eyeballing:
   `settings.json` must bring back the shipped defaults; a *corrupt* one must leave you
   with defaults and the file untouched (nothing should overwrite it).
 - **Dashed tool-change traverse:** build a job with **two tools** (or two origins),
-  Run, and look at the blue moves — the lift to tool-change height, the cross, the
+  uncheck **Machine tool-change routine**, click Run, and look at the blue moves —
+  the lift to tool-change height, the cross, the
   descent. They must be **dashed**; everything else stays solid, rapids included.
   Then check the pattern is legible at the scale you work at: on a small part and on
   a large one the dashes should look about the same size, because the period comes

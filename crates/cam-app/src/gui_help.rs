@@ -91,6 +91,7 @@ fn illustration(help: &str) -> Option<&'static [u8]> {
             Plunge::Helix {
                 radius: 1.0,
                 pitch: 1.0,
+                ramp_clearance: Some(0.0),
             },
             Plunge::ZigZag {
                 length: 1.0,
@@ -199,6 +200,7 @@ mod tests {
             Plunge::Helix {
                 radius: 1.0,
                 pitch: 1.0,
+                ramp_clearance: Some(0.0),
             },
             Plunge::ZigZag {
                 length: 1.0,

@@ -94,6 +94,8 @@ fn setup(operations: Vec<Operation>, tools: Vec<Tool>) -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 
@@ -197,6 +199,7 @@ fn assert_no_rapid_onto_uncut_stock(program: &Program, floor: f64) {
 fn pocket_doc() -> Document {
     let op = PocketOp {
         maximum_stepover: None,
+        minimum_helix_diameter: None,
         parameter_expressions: Default::default(),
         wrap: None,
         additional_regions: Vec::new(),
@@ -563,6 +566,7 @@ fn lifted_pocket_links_preserve_floor_coverage_and_simulate_clean() {
             Plunge::Helix {
                 radius: 1.,
                 pitch: 0.5,
+                ramp_clearance: Some(0.0),
             },
             true,
         ),
@@ -743,6 +747,7 @@ fn adaptive_reference_pocket_uses_lifted_rapid_links_and_clears_each_depth() {
             Plunge::Helix {
                 radius: 2.,
                 pitch: 1.,
+                ramp_clearance: Some(0.0),
             },
             0.,
         ),

@@ -59,6 +59,7 @@ fn profile_distinguishes_plunge_ramp_and_independent_entry_exit_feeds() {
         Plunge::Helix {
             radius: 1.,
             pitch: 0.5,
+            ramp_clearance: Some(0.0),
         },
         Plunge::ZigZag {
             length: 2.,
@@ -120,6 +121,7 @@ fn pocket_passes_entry_feeds_through_the_shared_clearing_engine() {
     op.clear.plunge = Plunge::Helix {
         radius: 0.5,
         pitch: 0.5,
+        ramp_clearance: Some(0.0),
     };
     let motions = run(PocketStrategy::new(op), &[tool()]);
     assert!(motions

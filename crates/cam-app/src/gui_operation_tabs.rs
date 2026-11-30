@@ -106,6 +106,10 @@ pub(super) fn field_tab(field: Field) -> OperationTab {
         | Field::LeadOverlap
         | Field::PlungeA
         | Field::PlungeB
+        | Field::HelixDiameter
+        | Field::MinimumHelixDiameter
+        | Field::RampClearance
+        | Field::ClearRampClearance
         | Field::ClearLeadInSize
         | Field::ClearLeadOutSize
         | Field::ClearLeadOverlap
@@ -273,7 +277,8 @@ pub(super) fn operation_field_invalid(op: &Operation, field: Field, value: f64) 
                 _ => false,
             }
         }
-        Field::PlungeB | Field::ClearPlungeB => value <= 0.0,
+        Field::PlungeB | Field::ClearPlungeB | Field::HelixDiameter => value <= 0.0,
+        Field::MinimumHelixDiameter => value < 0.0,
         Field::Clearance
         | Field::Retract
         | Field::TopOfStock

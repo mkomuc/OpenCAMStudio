@@ -534,20 +534,23 @@ impl PreparedPath {
                     None,
                 )?;
             } else {
+                let entry_plunge =
+                    leads::guard_plunge(job.guard, entry, self.entry.normal, job.plunge);
+                let entry_z = crate::emit::helix_start(entry_plunge, from_z, heights);
                 program.push(Step::Rapid {
                     to: Point3::new(entry.x, entry.y, heights.clearance),
                     tag: link,
                 });
-                crate::emit::descend_to(program, entry, from_z, heights, job.feed, job.id);
+                crate::emit::descend_to(program, entry, entry_z, heights, job.feed, job.id);
                 let tan = tangent(&self.sections[0], true);
                 crate::profile::emit_plunge(
                     program,
                     entry,
                     tan,
                     self.entry.normal,
-                    from_z,
+                    entry_z,
                     z,
-                    leads::guard_plunge(job.guard, entry, self.entry.normal, job.plunge),
+                    entry_plunge,
                     job.plunge_feed,
                     job.entry_feeds.ramp(job.feed),
                     plunge,

@@ -147,7 +147,7 @@ impl Post for EstlcamPost {
                 }
                 Step::Dwell { seconds } if *seconds == 0.0 => {}
                 Step::Dwell { .. } => return Err(unsupported("timed dwell (G4)")),
-                Step::Rapid { to, .. } => w.rapid(*to)?,
+                Step::Rapid { to, tag } => w.rapid_step(*to, tag.kind)?,
                 Step::Linear { to, feed, .. } => w.feed_move(*to, *feed)?,
                 Step::Arc {
                     end,

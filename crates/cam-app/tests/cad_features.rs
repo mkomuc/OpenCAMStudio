@@ -1336,6 +1336,14 @@ fn positive_world_floor_uses_physical_depth_and_matches_an_independent_planar_cu
         }
     });
     let id = app.create_cad_operation(OpKind::Pocket, vec![r]).unwrap();
+    // Use the same explicit entry style in both programs to isolate the depth transform.
+    app.edit_operation(id, |operation| {
+        let Operation::Pocket(pocket) = operation else {
+            unreachable!();
+        };
+        pocket.clear.plunge = Plunge::Straight;
+        pocket.parameter_expressions.clear();
+    });
     let outcome = app.run(&CancelToken::new());
     assert_eq!(
         outcome.completion,
@@ -1369,6 +1377,7 @@ fn positive_world_floor_uses_physical_depth_and_matches_an_independent_planar_cu
     };
     planar.add_operation(Operation::Pocket(PocketOp {
         maximum_stepover: None,
+        minimum_helix_diameter: None,
         parameter_expressions: Default::default(),
         wrap: None,
         additional_regions: Vec::new(),

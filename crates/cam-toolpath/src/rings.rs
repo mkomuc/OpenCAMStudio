@@ -220,10 +220,12 @@ fn enter_with_plunge(
     // from the top of stock, or from the floor the previous level left.
     let ramp_top = from_z.min(h.top_of_stock);
     let ramp = crate::profile::contour_ramp(ring, lead_path, plunge, ramp_top, z);
+    let entry_plunge = crate::leads::guard_plunge(guard, p, out, plunge);
     // Where the tool comes down: the ramp's own start (above the material when there is
     // a lead to fly in), or the entry footprint.
     let (down_at, arrive_at) = match &ramp {
         Some((path, _, top)) => (path[0], top.max(z)),
+        None if local_from.is_none() => (p, crate::emit::helix_start(entry_plunge, from_z, h)),
         None => (p, from_z),
     };
     if let Some(from) = local_from {
@@ -275,9 +277,9 @@ fn enter_with_plunge(
         p,
         tan,
         out,
-        from_z,
+        arrive_at,
         z,
-        crate::leads::guard_plunge(guard, p, out, plunge),
+        entry_plunge,
         plunge_feed,
         entry_feeds.ramp(feed),
         Tag::new(id, MoveKind::Plunge),
@@ -331,7 +333,10 @@ fn approach(
     let hop = (p.x - prev_end.x).hypot(p.y - prev_end.y);
     let local = hop <= link_threshold
         && (guard.is_empty() || hop <= 1e-9 || crate::linking::contained(guard, prev_end, p));
-    if local && (lift_height == 0.0 || hop <= 1e-9) {
+    // Concentric pocket rings at this depth can feed across the remaining
+    // stepover when the entire link stays in the allowed cutter-centre region.
+    // A lead-in on the next ring does not turn that link into a new plunge.
+    if local && (lift_height == 0.0 || hop <= 1e-9 || (helix.is_some() && !guard.is_empty())) {
         prog.push(Step::Linear {
             to: Point3::new(p.x, p.y, z),
             feed,

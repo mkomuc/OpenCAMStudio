@@ -162,7 +162,22 @@ impl Strategy for CarveStrategy {
 impl CarveStrategy {
     fn compute_resolved_parameters(&self, env: &JobEnv, cancel: &CancelToken) -> StrategyResult {
         let op = &self.op;
-        if let Err(reason) = op.entry_feeds.validate() {
+        let validate_clearance = || {
+            op.plunge.validate_ramp_clearance()?;
+            let plunge = op.plunge.with_default_ramp_clearance(0.0, op.depth);
+            crate::emit::validate_helix_drop(
+                plunge,
+                plunge
+                    .ramp_clearance()
+                    .map_or(0.0, |z| z.min((env.heights.clearance - op.top).max(0.0)))
+                    + op.depth,
+            )?;
+            if let Some(clear) = &op.clear {
+                clear.params.plunge.validate_ramp_clearance()?;
+            }
+            Ok(())
+        };
+        if let Err(reason) = op.entry_feeds.validate().and_then(|_| validate_clearance()) {
             return StrategyResult {
                 diagnostics: vec![Diagnostic::error(reason)],
                 ..Default::default()
@@ -461,7 +476,7 @@ impl CarveStrategy {
                             first,
                             spacing,
                             clearing: cp.clearing,
-                            plunge: cp.plunge,
+                            plunge: cp.plunge.with_default_ramp_clearance(stepdown, op.depth),
                             feed,
                             plunge_feed,
                             entry_feeds: op.entry_feeds,
@@ -870,6 +885,7 @@ fn emit_loop(
         _ => crate::profile::rotate_to_start(contour, op.start),
     };
     let start = pts[0];
+    let plunge = op.plunge.with_default_ramp_clearance(0.0, op.depth);
 
     // Where the descent into this loop begins: the depth the tool already sits at when
     // it links in, otherwise the carved surface. Never the retract plane — a ramp that
@@ -922,18 +938,31 @@ fn emit_loop(
                 // plunge, not a no-op), and every floor loop after the first sits at the
                 // depth the tool is already at — one redundant `G1` per loop, over
                 // hundreds of loops.
-                None if (z - zq).abs() > 1e-12 => crate::profile::emit_plunge(
-                    body,
-                    start,
-                    tan,
-                    inward,
-                    zq,
-                    z,
-                    op.plunge,
-                    op.plunge_feed,
-                    op.entry_feeds.ramp(op.feed),
-                    tags.plunge,
-                ),
+                None if (z - zq).abs() > 1e-12 => {
+                    let entry_z = if z < zq {
+                        crate::emit::helix_start(plunge, zq, heights).max(zq)
+                    } else {
+                        zq
+                    };
+                    if entry_z > zq {
+                        body.push(Step::Rapid {
+                            to: Point3::new(start.x, start.y, entry_z),
+                            tag: tags.link,
+                        });
+                    }
+                    crate::profile::emit_plunge(
+                        body,
+                        start,
+                        tan,
+                        inward,
+                        entry_z,
+                        z,
+                        plunge,
+                        op.plunge_feed,
+                        op.entry_feeds.ramp(op.feed),
+                        tags.plunge,
+                    );
+                }
                 None => {}
             }
         }
@@ -968,7 +997,11 @@ fn emit_loop(
                     );
                 }
                 None => {
-                    let from_z = heights.retract.max(op.top);
+                    let from_z = plunge
+                        .ramp_clearance()
+                        .map_or(heights.retract.max(op.top), |offset| {
+                            (op.top + offset).min(heights.clearance)
+                        });
                     body.push(Step::Rapid {
                         to: Point3::new(start.x, start.y, from_z),
                         tag: tags.link,
@@ -980,7 +1013,7 @@ fn emit_loop(
                         inward,
                         from_z,
                         z,
-                        op.plunge,
+                        plunge,
                         op.plunge_feed,
                         op.entry_feeds.ramp(op.feed),
                         tags.plunge,
@@ -2316,6 +2349,7 @@ mod tests {
                 plunge: Plunge::Helix {
                     radius: 1.0,
                     pitch: 0.5,
+                    ramp_clearance: Some(0.0),
                 },
                 ..Default::default()
             },
@@ -2448,6 +2482,7 @@ mod tests {
         o.plunge = Plunge::Helix {
             radius: 0.5,
             pitch: 0.25,
+            ramp_clearance: Some(0.0),
         };
         let r = run(o, vbit(90.0, 0.0));
         assert!(errors(&r).is_empty(), "{:?}", errors(&r));

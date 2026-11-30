@@ -28,6 +28,8 @@ struct Dependencies {
     pocket_lead_revision: u32,
     #[serde(default)]
     face_pass_layout_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    helix_entry_revision: Option<u32>,
     #[serde(
         default,
         alias = "concentric_link_revision",
@@ -113,6 +115,19 @@ pub fn concentric_clearing_revision(operation: &Operation) -> Option<u32> {
     can_clear.then_some(2)
 }
 
+/// Invalidates fragments and verification generated before ramp-clearance support.
+pub fn helix_entry_revision(operation: &Operation) -> Option<u32> {
+    let helix = |plunge| matches!(plunge, Plunge::Helix { .. });
+    match operation {
+        Operation::Profile(p) => helix(p.plunge),
+        Operation::Pocket(p) => helix(p.clear.plunge),
+        Operation::Carve(p) => helix(p.plunge) || p.clear.is_some_and(|c| helix(c.params.plunge)),
+        Operation::Adaptive(_) => true,
+        _ => false,
+    }
+    .then_some(1)
+}
+
 impl OperationCache {
     /// Discard every retained version of the selected operations for an explicit
     /// recompute, while keeping unrelated operations available for reuse.
@@ -195,6 +210,7 @@ impl OperationCache {
                 0
             },
             concentric_clearing_revision: concentric_clearing_revision(op),
+            helix_entry_revision: helix_entry_revision(op),
             adaptive_domain_revision: if matches!(op, Operation::Parallel(_)) {
                 crate::ParallelStrategy::DOMAIN_REVISION
             } else if matches!(op, Operation::Spiral(_)) {

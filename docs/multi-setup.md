@@ -25,12 +25,14 @@ Cancel restores the committed values in every tab. Tab changes never commit.
 Resolve a draft before navigating to another setup or operation.
 
 Double-click a setup (or choose **Edit setup** from its context menu), then open
-the **Setup** tab's **Tool change** section. **Use machine maximum Z** is enabled
-by default; disable it to enter a **Tool-change height** in millimetres relative
-to the base WCS origin. Click **Apply setup** to save. This height is used before
-tool changes and manual re-fixturing and should be at or above every operation's
-clearance plane. The planner raises lower values to clearance, with a warning
-for differences greater than 0.000001 mm; smaller CAD padding is clamped silently.
+the **Setup** tab's **Tool change** section. **Machine tool-change routine** is
+checked by default in new projects. It lets the controller's `M6` routine handle
+positioning. Uncheck it to use a CAM-programmed height. Then choose **Use machine
+maximum Z** or enter a custom **Tool-change height**. Custom values are relative to
+the base WCS origin unless you check **Absolute coordinates** to use setup
+coordinates. Click **Apply setup** to save. For a CAM-programmed height, the planner
+raises values below operation clearance and warns when the difference exceeds
+0.000001 mm.
 
 The automatic value comes from **Maximum Z from base WCS** in the machine settings,
 not from the Z travel span. For example, 100 mm of travel from −50 to +50 gives a

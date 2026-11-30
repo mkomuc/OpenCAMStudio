@@ -111,7 +111,10 @@ use crate::{BoreOp, Tool};
 /// v50: Parallel transition type.
 /// v51: groove cutter and slitting saw tool types.
 /// v52: facing leads, pass transitions, and keep-tool-down control.
-pub const SCHEMA_VERSION: u32 = 52;
+/// v53: machine-managed tool-change positioning and absolute height entry.
+/// v54: preferred and minimum pocket helix diameters.
+/// v55: helix ramp clearance above the entry surface.
+pub const SCHEMA_VERSION: u32 = 55;
 
 /// How repeated instances are traversed when executing a pattern.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -779,11 +782,52 @@ pub enum Plunge {
     /// what an oscillating entry is for.
     Ramp { angle_deg: f64 },
     /// Spiral down on a helix of `radius` mm, `pitch` mm of descent per turn.
-    Helix { radius: f64, pitch: f64 },
+    Helix {
+        radius: f64,
+        pitch: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ramp_clearance: Option<f64>,
+    },
     /// Back-and-forth ramp of `length` mm at `angle_deg`, for narrow slots — an
     /// oscillation in place, for the case [`Ramp`](Self::Ramp) cannot serve because the
     /// tool has nowhere to travel.
     ZigZag { length: f64, angle_deg: f64 },
+}
+
+impl Plunge {
+    pub fn with_default_ramp_clearance(mut self, stepdown: f64, depth: f64) -> Self {
+        if let Self::Helix { ramp_clearance, .. } = &mut self {
+            ramp_clearance.get_or_insert_with(|| Self::default_ramp_clearance(stepdown, depth));
+        }
+        self
+    }
+
+    pub fn default_ramp_clearance(stepdown: f64, depth: f64) -> f64 {
+        1.05 * if stepdown > 0.0 { stepdown } else { depth }
+    }
+
+    pub fn ramp_clearance(self) -> Option<f64> {
+        match self {
+            Self::Helix { ramp_clearance, .. } => ramp_clearance,
+            _ => None,
+        }
+    }
+
+    pub fn set_ramp_clearance(&mut self, value: f64) {
+        if let Self::Helix { ramp_clearance, .. } = self {
+            *ramp_clearance = Some(value);
+        }
+    }
+
+    pub fn validate_ramp_clearance(self) -> Result<(), String> {
+        if self
+            .ramp_clearance()
+            .is_some_and(|z| !z.is_finite() || z < 0.0)
+        {
+            return Err("Ramp clearance height must be finite and nonnegative".into());
+        }
+        Ok(())
+    }
 }
 
 /// Holding tabs placed by distance, exact count or selected contour locations.
@@ -1271,6 +1315,9 @@ pub struct PocketOp {
     /// Older operations derive this from their saved overlap and the cutter diameter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum_stepover: Option<f64>,
+    /// Smallest allowed pocket helix diameter in mm. Absent keeps the preferred size fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_helix_diameter: Option<f64>,
     /// How this pocket is cleared — stepdown, wall allowance, feeds,
     /// plunge style, leads, and the engagement cap.
     ///
@@ -1291,6 +1338,21 @@ pub struct PocketOp {
 }
 
 impl PocketOp {
+    /// Creation default. The cutter-dependent diameters are resolved with the operation's tool.
+    pub fn set_default_helix(&mut self) {
+        use crate::OperationParameter::{HelixDiameter, MinimumHelixDiameter};
+
+        self.clear.plunge = Plunge::Helix {
+            radius: 2.0,
+            pitch: 1.0,
+            ramp_clearance: None,
+        };
+        for parameter in [HelixDiameter, MinimumHelixDiameter] {
+            self.parameter_expressions
+                .insert(parameter, parameter.default_expression().into());
+        }
+    }
+
     pub fn concentric_stepover(&self, diameter: f64) -> f64 {
         self.maximum_stepover.unwrap_or_else(|| {
             diameter
@@ -1395,6 +1457,8 @@ pub struct AdaptiveOp {
 /// explicit; invalid or unsupported combinations stop generation with an error.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AdaptiveParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp_clearance: Option<f64>,
     /// Vertical lift above the cutting level during stay-down transitions, mm.
     #[serde(default = "default_adaptive_lift_height")]
     pub lift_height: f64,
@@ -1488,6 +1552,7 @@ impl AdaptiveParams {
 impl Default for AdaptiveParams {
     fn default() -> Self {
         Self {
+            ramp_clearance: None,
             lift_height: default_adaptive_lift_height(),
             lead_in_radius: default_adaptive_lead_radius(),
             lead_out_radius: default_adaptive_lead_radius(),
@@ -2631,11 +2696,17 @@ pub struct Setup {
     /// once the next operation takes over. It sits **above** the toolpath
     /// [`clearance`](Heights::clearance) plane — a tool change wants maximum clearance
     /// (an ATC swing, an operator's hands during a re-fixture), not the cutting-traverse
-    /// height. The editor presents this relative to the base workpiece origin.
+    /// height. The editor can present this relative to the base workpiece origin.
     /// `None` (the default) resolves to the machine's max WCS Z at plan time
     /// via [`resolved_tool_change_height`](Self::resolved_tool_change_height).
     #[serde(default)]
     pub tool_change_height: Option<f64>,
+    /// Leave tool-change positioning to the machine controller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_change_machine_managed: bool,
+    /// Edit the height in setup coordinates instead of relative to the base WCS.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_change_height_absolute: bool,
 }
 
 impl Setup {
@@ -2766,6 +2837,15 @@ impl Setup {
     pub fn resolved_tool_change_height(&self, machine_max_z: f64) -> f64 {
         self.tool_change_height
             .unwrap_or(machine_max_z + self.origin[2])
+    }
+
+    /// The datum offset to add to an entered tool-change height.
+    pub fn tool_change_height_input_offset(&self) -> f64 {
+        if self.tool_change_height_absolute {
+            0.0
+        } else {
+            self.origin[2]
+        }
     }
 
     /// The part-space position of the origin with the given `index`: the base
@@ -3331,6 +3411,8 @@ mod tests {
             origin: [0.0; 3],
             origin_index: 1,
             tool_change_height: None,
+            tool_change_machine_managed: false,
+            tool_change_height_absolute: false,
         };
         setup.stock_to_leave.insert(
             7,

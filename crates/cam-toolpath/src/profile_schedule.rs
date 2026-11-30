@@ -66,6 +66,7 @@ pub(super) fn compute(op: &ProfileOp, env: &JobEnv, cancel: &CancelToken) -> Str
                         Plunge::Helix {
                             radius: tool.diameter,
                             pitch: 1.,
+                            ramp_clearance: Some(0.0),
                         },
                         loops[0].outer().points()[0],
                     )

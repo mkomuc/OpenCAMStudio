@@ -1396,7 +1396,9 @@ impl AppController {
             heights.validate()?;
         }
         if let Some(height) = setup.tool_change_height {
-            if !height.is_finite() || height < setup.heights.clearance {
+            if !height.is_finite()
+                || (!setup.tool_change_machine_managed && height < setup.heights.clearance)
+            {
                 return Err("Tool-change height must be at or above clearance".into());
             }
         }

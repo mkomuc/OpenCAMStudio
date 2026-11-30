@@ -668,7 +668,7 @@ impl State {
         let reposition = feed.is_none()
             || matches!(
                 tag.kind,
-                MoveKind::Link | MoveKind::Retract | MoveKind::Traverse
+                MoveKind::Link | MoveKind::Retract | MoveKind::Traverse | MoveKind::Resume
             );
         let lifting = (aa - ba).abs() < 1e-12 && (a.x - b.x).hypot(a.y - b.y) < 1e-9 && b.z > a.z;
         let neck_end = tool.neck_length.max(tool.flute_length);
