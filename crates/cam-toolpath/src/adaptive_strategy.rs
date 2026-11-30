@@ -545,13 +545,13 @@ impl AdaptiveStrategy {
                     climb: op.params.climb,
                 },
                 spindle: env.spindle,
-                plunge: Plunge::Helix {
-                    radius: (radius * 0.5).max(0.1),
-                    pitch: fine_pitch,
-                    ramp_clearance: Some(op.params.ramp_clearance.unwrap_or_else(|| {
+                plunge: Plunge::helix_from_pitch(
+                    (radius * 0.5).max(0.1),
+                    fine_pitch,
+                    Some(op.params.ramp_clearance.unwrap_or_else(|| {
                         Plunge::default_ramp_clearance(op.params.stepdown, 0.0)
                     })),
-                },
+                ),
                 feed: op.params.feed,
                 plunge_feed: op.params.plunge_feed,
                 entry_feeds: op.entry_feeds,

@@ -374,11 +374,7 @@ mod tests {
             unreachable!();
         };
         pocket.parameter_expressions.clear();
-        pocket.clear.plunge = cam_model::Plunge::Helix {
-            radius: 3.4567,
-            pitch: 3.0,
-            ramp_clearance: Some(0.0),
-        };
+        pocket.clear.plunge = cam_model::Plunge::helix_from_pitch(3.4567, 3.0, Some(0.0));
         let id = pocket.id;
         app.controller.edit_setup(|setup| {
             setup.tools = vec![cam_model::Tool {

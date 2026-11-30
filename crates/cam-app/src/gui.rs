@@ -992,11 +992,7 @@ impl PlungeKind {
         match self {
             PlungeKind::Straight => Plunge::Straight,
             PlungeKind::Ramp => Plunge::Ramp { angle_deg: 5.0 },
-            PlungeKind::Helix => Plunge::Helix {
-                radius: 2.0,
-                pitch: 1.0,
-                ramp_clearance: None,
-            },
+            PlungeKind::Helix => Plunge::default_helix(),
             PlungeKind::ZigZag => Plunge::ZigZag {
                 length: 5.0,
                 angle_deg: 5.0,
@@ -1488,10 +1484,14 @@ enum Field {
     Engagement,
     /// Plunge parameter A: ramp/zig-zag angle, or helix radius.
     PlungeA,
-    /// Plunge parameter B: zig-zag length, or helix pitch.
+    /// Plunge parameter B: zig-zag length.
     PlungeB,
     HelixDiameter,
     MinimumHelixDiameter,
+    RampingAngle,
+    RampTaperAngle,
+    ClearRampingAngle,
+    ClearRampTaperAngle,
     RampClearance,
     ClearRampClearance,
     /// Carve: radial spacing of the carve rings (mm); 0 = auto.
@@ -1515,7 +1515,7 @@ enum Field {
     ClearLeadOutSize,
     /// Carve clearing pass: plunge parameter A (ramp/zig-zag angle, or helix radius).
     ClearPlungeA,
-    /// Carve clearing pass: plunge parameter B (zig-zag length, or helix pitch).
+    /// Carve clearing pass: zig-zag length.
     ClearPlungeB,
     /// Carve clearing pass: allowance left off the carved surface for the V-bit (mm).
     ClearOffset,
@@ -1680,6 +1680,10 @@ impl Field {
             Field::PlungeB => "Plunge parameter 2",
             Field::HelixDiameter => "Helix diameter (mm)",
             Field::MinimumHelixDiameter => "Minimum helix diameter (mm)",
+            Field::RampingAngle => "Ramping angle (°)",
+            Field::RampTaperAngle => "Ramp taper angle (°)",
+            Field::ClearRampingAngle => "Clearing ramping angle (°)",
+            Field::ClearRampTaperAngle => "Clearing ramp taper angle (°)",
             Field::RampClearance => "Ramp clearance height (mm)",
             Field::ClearRampClearance => "Clearing ramp clearance height (mm)",
         }
@@ -1996,9 +2000,11 @@ impl Field {
             // quantity the chosen style actually uses. Deliberately does not enumerate
             // "angle or radius": that positional wording is what the kind-aware labels and
             // tooltips exist to replace.
-            Field::HelixDiameter => "Preferred diameter of the circle traced by the tool centre during a helical entry.",
-            Field::MinimumHelixDiameter => "Smallest diameter the planner may use when the preferred helix does not fit. Zero allows any positive diameter that fits.",
-            Field::RampClearance | Field::ClearRampClearance => "Vertical distance above the entry surface where the helix starts, limited by operation clearance. Defaults to 1.05 times the maximum stepdown.",
+            Field::HelixDiameter => "Preferred diameter of the tool-centre path at the start of a helical entry.",
+            Field::MinimumHelixDiameter => "Smallest starting diameter the planner may use if the preferred diameter does not fit. Zero allows any positive starting diameter that fits.",
+            Field::RampingAngle | Field::ClearRampingAngle => "Descent angle measured from horizontal. Shallower angles travel farther to reach the same depth.",
+            Field::RampTaperAngle | Field::ClearRampTaperAngle => "Included angle of the entry cone. Positive values narrow the helix as it descends. Zero keeps the diameter constant.",
+            Field::RampClearance | Field::ClearRampClearance => "Vertical distance above the entry surface where the helix starts, limited by operation clearance.",
             Field::PlungeA | Field::PlungeB => {
                 "A parameter of the plunge style chosen below. Pick a style and this box \
                  is labelled with the quantity it takes."
@@ -2195,12 +2201,12 @@ fn lead_size(lead: Lead) -> f64 {
 }
 
 /// Plunge parameters as `(a, b)` for the inspector: `(angle, —)` for ramp,
-/// `(radius, pitch)` for helix, `(angle, length)` for zig-zag, `(0, 0)` straight.
+/// `(radius, —)` for helix, `(angle, length)` for zig-zag, `(0, 0)` straight.
 fn plunge_params(plunge: Plunge) -> (f64, f64) {
     match plunge {
         Plunge::Straight => (0.0, 0.0),
         Plunge::Ramp { angle_deg } => (angle_deg, 0.0),
-        Plunge::Helix { radius, pitch, .. } => (radius, pitch),
+        Plunge::Helix { radius, .. } => (radius, 0.0),
         Plunge::ZigZag { length, angle_deg } => (angle_deg, length),
     }
 }
@@ -2223,9 +2229,15 @@ fn set_plunge_params(plunge: Plunge, a: f64, b: f64) -> Plunge {
     match plunge {
         Plunge::Straight => Plunge::Straight,
         Plunge::Ramp { .. } => Plunge::Ramp { angle_deg: a },
-        Plunge::Helix { ramp_clearance, .. } => Plunge::Helix {
+        Plunge::Helix {
+            ramp_angle_deg,
+            taper_angle_deg,
+            ramp_clearance,
+            ..
+        } => Plunge::Helix {
             radius: a,
-            pitch: b,
+            ramp_angle_deg,
+            taper_angle_deg,
             ramp_clearance,
         },
         Plunge::ZigZag { .. } => Plunge::ZigZag {
@@ -2238,23 +2250,12 @@ fn set_plunge_params(plunge: Plunge, a: f64, b: f64) -> Plunge {
 /// The inspector **label** for a plunge parameter — `first` selects the A/B slot,
 /// `clearing` the carve clearing pass's copy of the pair.
 ///
-/// These were positional — "Plunge angle/radius", "Plunge length/pitch" — one slot
-/// standing for two physically distinct quantities depending on the style, and the label
-/// had to say so because it could not name them. **An angle and a radius are not the same
-/// kind of thing** (Andreas, 2026-08-01): a ramp is always an angle in degrees, never a
-/// radius; a helix is always a radius and a pitch, both in millimetres.
-///
-/// A free function, and paired with [`plunge_param_help`], so the two can be checked
-/// against each other headlessly — the methods on the app need a selection, which is what
-/// let the help stay positional for four days after the labels stopped being so.
 fn plunge_param_label(plunge: Plunge, first: bool, clearing: bool) -> Option<&'static str> {
     Some(match (plunge, first, clearing) {
         (Plunge::Ramp { .. }, true, false) => "Ramp angle (°)",
         (Plunge::Ramp { .. }, true, true) => "Clearing ramp angle (°)",
         (Plunge::Helix { .. }, true, false) => "Helix radius (mm)",
-        (Plunge::Helix { .. }, false, false) => "Helix pitch (mm)",
         (Plunge::Helix { .. }, true, true) => "Clearing helix radius (mm)",
-        (Plunge::Helix { .. }, false, true) => "Clearing helix pitch (mm)",
         (Plunge::ZigZag { .. }, true, false) => "Zig-zag angle (°)",
         (Plunge::ZigZag { .. }, false, false) => "Zig-zag length (mm)",
         (Plunge::ZigZag { .. }, true, true) => "Clearing zig-zag angle (°)",
@@ -2283,14 +2284,7 @@ fn plunge_param_help(plunge: Plunge, first: bool) -> Option<&'static str> {
              steepens to fit rather than growing without bound."
         }
         (Plunge::Helix { .. }, true) => {
-            "Radius of the helix the tool spirals down on, measured from the entry point. \
-             The circle it travels is twice this across, plus the tool's own diameter, and \
-             all of it has to fit inside the material being entered."
-        }
-        (Plunge::Helix { .. }, false) => {
-            "How far the helix descends per full turn (mm). Together with the radius this \
-             already fixes the helix angle, which is why there is no separate angle \
-             control -- a third knob would overconstrain it."
+            "Starting radius of the tool-centre path. The entry must fit this circle plus the tool diameter."
         }
         (Plunge::ZigZag { .. }, true) => {
             "Angle from horizontal for the back-and-forth ramp. Use this style only where \
@@ -2680,6 +2674,8 @@ fn is_clear_field(field: Field) -> bool {
             | Field::ClearPlungeA
             | Field::ClearPlungeB
             | Field::ClearRampClearance
+            | Field::ClearRampingAngle
+            | Field::ClearRampTaperAngle
     )
 }
 
@@ -8813,6 +8809,8 @@ impl App {
                             Parameter::PlungeB,
                             Parameter::HelixDiameter,
                             Parameter::MinimumHelixDiameter,
+                            Parameter::RampingAngle,
+                            Parameter::RampTaperAngle,
                             Parameter::RampClearance,
                         ] {
                             p.parameter_expressions.remove(&parameter);
@@ -8838,6 +8836,8 @@ impl App {
                         Field::PlungeB,
                         Field::HelixDiameter,
                         Field::MinimumHelixDiameter,
+                        Field::RampingAngle,
+                        Field::RampTaperAngle,
                         Field::RampClearance,
                     ] {
                         self.fields.remove(&field);
@@ -14261,7 +14261,15 @@ fn op_kind(op: &Operation) -> &'static str {
 
 /// Read an operation's value for a given field, if the op has it.
 fn op_field(op: &Operation, field: Field) -> Option<f64> {
-    if matches!(field, Field::RampClearance | Field::ClearRampClearance) {
+    if matches!(
+        field,
+        Field::RampClearance
+            | Field::ClearRampClearance
+            | Field::RampingAngle
+            | Field::RampTaperAngle
+            | Field::ClearRampingAngle
+            | Field::ClearRampTaperAngle
+    ) {
         return parameter_expressions::parameter(field)?.value(op);
     }
     if let Field::Wrap(number) = field {
@@ -14999,7 +15007,14 @@ fn apply_op_fields(op: &mut Operation, parsed: &BTreeMap<Field, f64>) {
             o.plunge = set_plunge_params(o.plunge, a, b);
         }
     }
-    for field in [Field::RampClearance, Field::ClearRampClearance] {
+    for field in [
+        Field::RampClearance,
+        Field::ClearRampClearance,
+        Field::RampingAngle,
+        Field::RampTaperAngle,
+        Field::ClearRampingAngle,
+        Field::ClearRampTaperAngle,
+    ] {
         if let (Some(value), Some(parameter)) =
             (get(field), parameter_expressions::parameter(field))
         {
@@ -19523,11 +19538,7 @@ mod inspector_field_tests {
                 multiple_depths: Default::default(),
                 adaptive_enabled: None,
                 pocket_overlap: None,
-                plunge: Plunge::Helix {
-                    radius: 1.0,
-                    pitch: 0.5,
-                    ramp_clearance: None,
-                },
+                plunge: Plunge::helix_from_pitch(1.0, 0.5, None),
                 ..Default::default()
             },
         });
@@ -19562,11 +19573,7 @@ mod inspector_field_tests {
         assert_eq!(c.plunge, Plunge::Ramp { angle_deg: 12.0 });
         assert_eq!(
             c.clear.expect("the clearing pass").params.plunge,
-            Plunge::Helix {
-                radius: 1.0,
-                pitch: 0.5,
-                ramp_clearance: None
-            },
+            Plunge::helix_from_pitch(1.0, 0.5, None),
             "editing the V-bit's plunge moved the clearing pass's"
         );
     }

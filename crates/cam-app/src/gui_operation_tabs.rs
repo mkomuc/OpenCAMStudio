@@ -108,6 +108,10 @@ pub(super) fn field_tab(field: Field) -> OperationTab {
         | Field::PlungeB
         | Field::HelixDiameter
         | Field::MinimumHelixDiameter
+        | Field::RampingAngle
+        | Field::RampTaperAngle
+        | Field::ClearRampingAngle
+        | Field::ClearRampTaperAngle
         | Field::RampClearance
         | Field::ClearRampClearance
         | Field::ClearLeadInSize
@@ -279,6 +283,8 @@ pub(super) fn operation_field_invalid(op: &Operation, field: Field, value: f64) 
         }
         Field::PlungeB | Field::ClearPlungeB | Field::HelixDiameter => value <= 0.0,
         Field::MinimumHelixDiameter => value < 0.0,
+        Field::RampingAngle | Field::ClearRampingAngle => !(0.0 < value && value < 90.0),
+        Field::RampTaperAngle | Field::ClearRampTaperAngle => !(0.0..180.0).contains(&value),
         Field::Clearance
         | Field::Retract
         | Field::TopOfStock

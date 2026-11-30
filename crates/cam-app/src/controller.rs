@@ -4619,7 +4619,15 @@ mod tests {
         match app.selected_operation() {
             Some(Operation::Pocket(o)) => {
                 assert!(o.islands.is_empty(), "no islands by default");
-                assert!(matches!(o.clear.plunge, Plunge::Helix { pitch: 1.0, .. }));
+                assert!(matches!(
+                    o.clear.plunge,
+                    Plunge::Helix {
+                        ramp_angle_deg: 3.0,
+                        taper_angle_deg: 1.0,
+                        ramp_clearance: Some(2.5),
+                        ..
+                    }
+                ));
                 use cam_model::OperationParameter::{HelixDiameter, MinimumHelixDiameter};
                 let operation = app.selected_operation().unwrap();
                 let mut tool = app

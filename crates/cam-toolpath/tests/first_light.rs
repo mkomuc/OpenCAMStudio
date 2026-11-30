@@ -836,11 +836,7 @@ fn arc_lead_and_helix_plunge_post_to_helical_gcode() {
         lead_in: Lead::Arc { radius: 3.0 },
         lead_out: Lead::Arc { radius: 3.0 },
         lead_overlap: 0.0,
-        plunge: Plunge::Helix {
-            radius: 2.0,
-            pitch: 1.0,
-            ramp_clearance: Some(0.0),
-        },
+        plunge: Plunge::helix_from_pitch(2.0, 1.0, Some(0.0)),
     };
     let tool = Tool {
         number: 1,

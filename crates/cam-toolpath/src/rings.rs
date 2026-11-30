@@ -283,7 +283,8 @@ fn enter_with_plunge(
         plunge_feed,
         entry_feeds.ramp(feed),
         Tag::new(id, MoveKind::Plunge),
-    );
+    )
+    .map_err(RingsError::Limit)?;
     Ok(None)
 }
 

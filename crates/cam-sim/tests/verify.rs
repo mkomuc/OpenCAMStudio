@@ -255,11 +255,7 @@ fn pocket_finishing_clears_walls_without_crossing_islands_or_rapiding_through_st
     for climb in [true, false] {
         for plunge in [
             Plunge::Straight,
-            Plunge::Helix {
-                radius: 0.5,
-                pitch: 1.,
-                ramp_clearance: Some(0.0),
-            },
+            Plunge::helix_from_pitch(0.5, 1., Some(0.0)),
         ] {
             let mut op = pocket_op();
             op.islands = vec![square(17., 17., 23., 23.)];

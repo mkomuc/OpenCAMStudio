@@ -114,7 +114,7 @@ use crate::{BoreOp, Tool};
 /// v53: machine-managed tool-change positioning and absolute height entry.
 /// v54: preferred and minimum pocket helix diameters.
 /// v55: helix ramp clearance above the entry surface.
-pub const SCHEMA_VERSION: u32 = 55;
+pub const SCHEMA_VERSION: u32 = 56;
 
 /// How repeated instances are traversed when executing a pattern.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -764,7 +764,7 @@ pub enum Lead {
 }
 
 /// How the tool enters the material in Z at the start of each pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub enum Plunge {
     /// A straight vertical plunge (the default; fine for drills/centre-cutting mills).
     #[default]
@@ -781,11 +781,13 @@ pub enum Plunge {
     /// Use [`ZigZag`](Self::ZigZag) instead where there is no room to travel — that is
     /// what an oscillating entry is for.
     Ramp { angle_deg: f64 },
-    /// Spiral down on a helix of `radius` mm, `pitch` mm of descent per turn.
+    /// Spiral down from the given radius at an angle from horizontal.
     Helix {
         radius: f64,
-        pitch: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ramp_angle_deg: f64,
+        /// Included angle of the cone, with zero giving a cylindrical helix.
+        taper_angle_deg: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
         ramp_clearance: Option<f64>,
     },
     /// Back-and-forth ramp of `length` mm at `angle_deg`, for narrow slots — an
@@ -794,7 +796,105 @@ pub enum Plunge {
     ZigZag { length: f64, angle_deg: f64 },
 }
 
+impl<'de> serde::Deserialize<'de> for Plunge {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        enum SavedPlunge {
+            Straight,
+            Ramp {
+                angle_deg: f64,
+            },
+            Helix {
+                radius: f64,
+                ramp_angle_deg: Option<f64>,
+                pitch: Option<f64>,
+                #[serde(default)]
+                taper_angle_deg: f64,
+                ramp_clearance: Option<f64>,
+            },
+            ZigZag {
+                length: f64,
+                angle_deg: f64,
+            },
+        }
+        Ok(match SavedPlunge::deserialize(deserializer)? {
+            SavedPlunge::Straight => Self::Straight,
+            SavedPlunge::Ramp { angle_deg } => Self::Ramp { angle_deg },
+            SavedPlunge::ZigZag { length, angle_deg } => Self::ZigZag { length, angle_deg },
+            SavedPlunge::Helix {
+                radius,
+                ramp_angle_deg,
+                pitch,
+                taper_angle_deg,
+                ramp_clearance,
+            } => Self::Helix {
+                radius,
+                ramp_angle_deg: ramp_angle_deg
+                    .or_else(|| pitch.map(|pitch| Self::helix_angle_from_pitch(radius, pitch)))
+                    .ok_or_else(|| serde::de::Error::missing_field("ramp_angle_deg"))?,
+                taper_angle_deg,
+                ramp_clearance,
+            },
+        })
+    }
+}
+
 impl Plunge {
+    pub const DEFAULT_RAMP_CLEARANCE: f64 = 2.5;
+    pub const DEFAULT_RAMP_TAPER_ANGLE: f64 = 1.0;
+
+    pub fn default_helix() -> Self {
+        Self::Helix {
+            radius: 2.0,
+            ramp_angle_deg: 3.0,
+            taper_angle_deg: Self::DEFAULT_RAMP_TAPER_ANGLE,
+            ramp_clearance: Some(Self::DEFAULT_RAMP_CLEARANCE),
+        }
+    }
+
+    /// Convert the legacy drop per turn at the specified cutter-centre radius.
+    pub fn helix_angle_from_pitch(radius: f64, pitch: f64) -> f64 {
+        (pitch / (std::f64::consts::TAU * radius))
+            .atan()
+            .to_degrees()
+    }
+
+    pub fn helix_from_pitch(radius: f64, pitch: f64, ramp_clearance: Option<f64>) -> Self {
+        Self::Helix {
+            radius,
+            ramp_angle_deg: Self::helix_angle_from_pitch(radius, pitch),
+            taper_angle_deg: 0.0,
+            ramp_clearance,
+        }
+    }
+
+    pub fn validate_helix(self) -> Result<(), String> {
+        if let Self::Helix {
+            radius,
+            ramp_angle_deg,
+            taper_angle_deg,
+            ..
+        } = self
+        {
+            if !radius.is_finite() || radius <= 0.0 {
+                return Err("Helix radius must be finite and positive".into());
+            }
+            if !(0.0 < ramp_angle_deg && ramp_angle_deg < 90.0) {
+                return Err("Helix ramping angle must be greater than 0° and less than 90°".into());
+            }
+            if !(0.0..180.0).contains(&taper_angle_deg) {
+                return Err("Ramp taper angle must be at least 0° and less than 180°".into());
+            }
+            if ramp_angle_deg.to_radians().tan() * (taper_angle_deg.to_radians() / 2.0).tan() >= 1.0
+            {
+                return Err(
+                    "Helix ramping angle plus half the taper angle must be less than 90°".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_default_ramp_clearance(mut self, stepdown: f64, depth: f64) -> Self {
         if let Self::Helix { ramp_clearance, .. } = &mut self {
             ramp_clearance.get_or_insert_with(|| Self::default_ramp_clearance(stepdown, depth));
@@ -802,6 +902,7 @@ impl Plunge {
         self
     }
 
+    /// Restore the stepdown-based clearance used by saved entries without a value.
     pub fn default_ramp_clearance(stepdown: f64, depth: f64) -> f64 {
         1.05 * if stepdown > 0.0 { stepdown } else { depth }
     }
@@ -1342,11 +1443,7 @@ impl PocketOp {
     pub fn set_default_helix(&mut self) {
         use crate::OperationParameter::{HelixDiameter, MinimumHelixDiameter};
 
-        self.clear.plunge = Plunge::Helix {
-            radius: 2.0,
-            pitch: 1.0,
-            ramp_clearance: None,
-        };
+        self.clear.plunge = Plunge::default_helix();
         for parameter in [HelixDiameter, MinimumHelixDiameter] {
             self.parameter_expressions
                 .insert(parameter, parameter.default_expression().into());
@@ -1449,7 +1546,7 @@ pub struct AdaptiveOp {
     pub entry_feeds: crate::EntryFeeds,
     #[serde(default = "default_work_offset")]
     pub work_offset: u32,
-    #[serde(default)]
+    #[serde(default = "AdaptiveParams::legacy_default")]
     pub params: AdaptiveParams,
 }
 
@@ -1541,6 +1638,13 @@ fn default_adaptive_fine_stepdown() -> f64 {
 }
 
 impl AdaptiveParams {
+    fn legacy_default() -> Self {
+        Self {
+            ramp_clearance: None,
+            ..Self::default()
+        }
+    }
+
     /// Spend one quarter of the operation tolerance on frontier simplification and
     /// corner detection. This gives 0.025 mm at the default 0.1 mm tolerance.
     /// Motion remains guarded by the original boundary and path certification.
@@ -1552,7 +1656,7 @@ impl AdaptiveParams {
 impl Default for AdaptiveParams {
     fn default() -> Self {
         Self {
-            ramp_clearance: None,
+            ramp_clearance: Some(Plunge::DEFAULT_RAMP_CLEARANCE),
             lift_height: default_adaptive_lift_height(),
             lead_in_radius: default_adaptive_lead_radius(),
             lead_out_radius: default_adaptive_lead_radius(),
@@ -1580,6 +1684,8 @@ mod adaptive_params_tests {
         let mut clear: ClearParams = serde_json::from_str("{}").unwrap();
         let mut adaptive: AdaptiveParams = serde_json::from_str("{}").unwrap();
         assert_eq!(clear.lift_height, 0.0);
+        assert_eq!(AdaptiveParams::default().ramp_clearance, Some(2.5));
+        assert_eq!(adaptive.ramp_clearance, None);
         assert_eq!(adaptive.lift_height, 0.2);
         assert_eq!(adaptive.lead_in_radius, 0.6);
         assert_eq!(adaptive.lead_out_radius, 0.6);

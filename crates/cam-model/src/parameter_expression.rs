@@ -281,6 +281,12 @@ impl<F: FnMut(&str) -> Result<f64, String>> Parser<'_, F> {
             ("ceil", [a]) => a.ceil(),
             ("round", [a]) => a.round(),
             ("pow", [a, b]) => a.powf(*b),
+            ("rampAngleForPitch", [radius, pitch]) => {
+                crate::Plunge::helix_angle_from_pitch(*radius, *pitch)
+            }
+            ("pitchForRampAngle", [radius, angle]) => {
+                std::f64::consts::TAU * radius * angle.to_radians().tan()
+            }
             _ => return Err(format!("Unknown function or wrong argument count: {name}")),
         };
         finite(value)

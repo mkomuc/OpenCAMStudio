@@ -554,7 +554,8 @@ impl PreparedPath {
                     job.plunge_feed,
                     job.entry_feeds.ramp(job.feed),
                     plunge,
-                );
+                )
+                .map_err(crate::rings::RingsError::Limit)?;
             }
             self.entry
                 .emit(program, true, z, job.entry_feeds.lead_in(job.feed), job.id);

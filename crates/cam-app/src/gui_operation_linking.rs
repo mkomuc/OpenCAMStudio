@@ -40,6 +40,10 @@ impl Section {
             | Field::ClearPlungeA
             | Field::ClearPlungeB
             | Field::HelixDiameter
+            | Field::RampingAngle
+            | Field::RampTaperAngle
+            | Field::ClearRampingAngle
+            | Field::ClearRampTaperAngle
             | Field::RampClearance
             | Field::ClearRampClearance
             | Field::MinimumHelixDiameter => Self::Ramping,

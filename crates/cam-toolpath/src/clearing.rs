@@ -145,14 +145,7 @@ pub(crate) fn clear_validated(
             "Lift height must be finite and nonnegative".into(),
         ));
     }
-    if let Some(lowest) = levels.iter().copied().reduce(f64::min) {
-        let start = crate::emit::helix_start(
-            job.plunge,
-            heights.retract.max(heights.top_of_stock),
-            heights,
-        );
-        crate::emit::validate_helix_drop(job.plunge, start - lowest).map_err(RingsError::Limit)?;
-    }
+    job.plunge.validate_helix().map_err(RingsError::Limit)?;
     let prefer_stay_down = tool_3d.is_some();
     let flat_floor = tool_3d.is_some_and(|tool| {
         matches!(
@@ -767,7 +760,8 @@ fn emit_adaptive_moves_with_travel(
                     job.plunge_feed,
                     job.entry_feeds.ramp(job.feed),
                     plunge_tag,
-                ),
+                )
+                .map_err(RingsError::Limit)?,
             }
         }
 
@@ -1579,11 +1573,7 @@ mod tests {
             "at least one entry per level, got {straight_drops}"
         );
 
-        let (helix_arcs, helix_drops) = plunges(Plunge::Helix {
-            radius: 1.0,
-            pitch: 0.5,
-            ramp_clearance: Some(0.0),
-        });
+        let (helix_arcs, helix_drops) = plunges(Plunge::helix_from_pitch(1.0, 0.5, Some(0.0)));
         assert!(helix_arcs > 0, "a helix plunge must emit arcs");
         assert_eq!(
             helix_drops, 0,
@@ -1611,11 +1601,7 @@ mod tests {
                 engagement: 2.0,
                 climb,
             });
-            job.plunge = Plunge::Helix {
-                radius: 2.0,
-                pitch: 0.5,
-                ramp_clearance: Some(0.0),
-            };
+            job.plunge = Plunge::helix_from_pitch(2.0, 0.5, Some(0.0));
             job.lead_in = Lead::Arc { radius: 1.0 }; // hold it on the concentric path
             let mut prog = Program::new();
             let Ok(_) = clear(
@@ -1674,11 +1660,7 @@ mod tests {
         let heights = Heights::new(5.0, 2.0, 0.0);
         let levels = [-1.0, -2.0];
         let mut job = frame_clearjob(frame_job()); // climb + cap ⇒ the steered clearer
-        job.plunge = Plunge::Helix {
-            radius: 1.0,
-            pitch: 0.5,
-            ramp_clearance: Some(0.0),
-        };
+        job.plunge = Plunge::helix_from_pitch(1.0, 0.5, Some(0.0));
         let mut prog = Program::new();
         let Ok(n) = clear(
             &mut prog,

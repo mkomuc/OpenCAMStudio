@@ -90,8 +90,16 @@ impl App {
     fn system_parameter_default(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
         let parameter = parameter(field)?;
-        if let Some(source) = parameter.ramp_clearance_default_source(op) {
-            return Some(format!("={source}"));
+        match field {
+            Field::RampClearance | Field::ClearRampClearance => {
+                parameter.value(op)?;
+                return Some(fmt_num(Plunge::DEFAULT_RAMP_CLEARANCE));
+            }
+            Field::RampTaperAngle | Field::ClearRampTaperAngle => {
+                parameter.value(op)?;
+                return Some(fmt_num(Plunge::DEFAULT_RAMP_TAPER_ANGLE));
+            }
+            _ => {}
         }
         if let Some((plunge, first, _)) = self.plunge_param(field) {
             let (a, b) = plunge_params(PlungeKind::of(plunge).to_plunge());
@@ -406,6 +414,28 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::tests::Scratch;
+
+    #[test]
+    fn pocket_helix_resets_to_the_system_taper_and_clearance() {
+        let (mut app, _) = App::new();
+        app.controller = AppController::new(crate::default_machine());
+        app.controller.open_dxf(SAMPLE_DXF, "defaults.dxf").unwrap();
+        app.controller.new_operation(OpKind::Pocket);
+        let Selection::Operation(id) = app.controller.selection() else {
+            panic!("pocket should be selected");
+        };
+        app.begin_operation_draft(id);
+        for (field, edited, default) in [
+            (Field::RampTaperAngle, "12", "1"),
+            (Field::RampClearance, "4", "2.5"),
+        ] {
+            assert_eq!(app.fields[&field], default);
+            let _ = app.update(Message::FieldChanged(field, edited.into()));
+            let _ = app.update(Message::OpenParameterMenu(field));
+            let _ = app.update(Message::ParameterMenuAction(Action::ResetSystem));
+            assert_eq!(app.fields[&field], default);
+        }
+    }
 
     #[test]
     fn pocket_engagement_has_independent_system_and_user_resets() {

@@ -63,11 +63,7 @@ pub(super) fn compute(op: &ProfileOp, env: &JobEnv, cancel: &CancelToken) -> Str
                     Side::Outside if loops.len() == 1 => profile_plunge_guard(
                         loops[0].outer().points(),
                         1.,
-                        Plunge::Helix {
-                            radius: tool.diameter,
-                            pitch: 1.,
-                            ramp_clearance: Some(0.0),
-                        },
+                        Plunge::helix_from_pitch(tool.diameter, 1., Some(0.0)),
                         loops[0].outer().points()[0],
                     )
                     .unwrap_or_default(),

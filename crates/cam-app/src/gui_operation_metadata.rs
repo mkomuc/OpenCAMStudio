@@ -44,13 +44,13 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
             match p.plunge {
                 Plunge::Straight => {}
                 Plunge::Ramp { .. } => fields.push(Field::PlungeA),
-                Plunge::Helix { .. } | Plunge::ZigZag { .. } => {
-                    fields.push(Field::PlungeA);
-                    fields.push(Field::PlungeB);
-                }
-            }
-            if matches!(p.plunge, Plunge::Helix { .. }) {
-                fields.push(Field::RampClearance);
+                Plunge::Helix { .. } => fields.extend([
+                    Field::PlungeA,
+                    Field::RampingAngle,
+                    Field::RampTaperAngle,
+                    Field::RampClearance,
+                ]),
+                Plunge::ZigZag { .. } => fields.extend([Field::PlungeA, Field::PlungeB]),
             }
             fields
         }
@@ -82,7 +82,8 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                     fields.extend([
                         Field::HelixDiameter,
                         Field::MinimumHelixDiameter,
-                        Field::PlungeB,
+                        Field::RampingAngle,
+                        Field::RampTaperAngle,
                         Field::RampClearance,
                     ]);
                 }
@@ -195,13 +196,13 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
             match c.plunge {
                 Plunge::Straight => {}
                 Plunge::Ramp { .. } => fields.push(Field::PlungeA),
-                Plunge::Helix { .. } | Plunge::ZigZag { .. } => {
-                    fields.push(Field::PlungeA);
-                    fields.push(Field::PlungeB);
-                }
-            }
-            if matches!(c.plunge, Plunge::Helix { .. }) {
-                fields.push(Field::RampClearance);
+                Plunge::Helix { .. } => fields.extend([
+                    Field::PlungeA,
+                    Field::RampingAngle,
+                    Field::RampTaperAngle,
+                    Field::RampClearance,
+                ]),
+                Plunge::ZigZag { .. } => fields.extend([Field::PlungeA, Field::PlungeB]),
             }
             // The clearing pass is a pocket over a derived region, so it gets a
             // pocket's controls -- all but two. `Depth` is not its own (the
@@ -227,13 +228,15 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                 match cl.params.plunge {
                     Plunge::Straight => {}
                     Plunge::Ramp { .. } => fields.push(Field::ClearPlungeA),
-                    Plunge::Helix { .. } | Plunge::ZigZag { .. } => {
-                        fields.push(Field::ClearPlungeA);
-                        fields.push(Field::ClearPlungeB);
+                    Plunge::Helix { .. } => fields.extend([
+                        Field::ClearPlungeA,
+                        Field::ClearRampingAngle,
+                        Field::ClearRampTaperAngle,
+                        Field::ClearRampClearance,
+                    ]),
+                    Plunge::ZigZag { .. } => {
+                        fields.extend([Field::ClearPlungeA, Field::ClearPlungeB])
                     }
-                }
-                if matches!(cl.params.plunge, Plunge::Helix { .. }) {
-                    fields.push(Field::ClearRampClearance);
                 }
             }
             fields

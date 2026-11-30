@@ -14,17 +14,6 @@ pub(crate) fn helix_start(plunge: Plunge, from_z: f64, h: &Heights) -> f64 {
     })
 }
 
-pub(crate) fn validate_helix_drop(plunge: Plunge, max_drop: f64) -> Result<(), String> {
-    if let Plunge::Helix { pitch, .. } = plunge {
-        if pitch > 0.0 && 2.0 * (max_drop / pitch).ceil() > cam_model::MAX_PROFILE_MOVES as f64 {
-            return Err(
-                "Helix motion budget exceeded; increase pitch or reduce ramp clearance".into(),
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Tolerance for recognising arcs in flattened offset loops (mm).
 pub(crate) const ARCFIT_TOL: f64 = cam_model::DEFAULT_ARC_FIT_TOLERANCE;
 

@@ -286,12 +286,78 @@ fn step(from: u32, doc: &mut Value) -> Result<(), MigrationError> {
         52 => Ok(()), // Existing setups retain planner-managed tool changes and WCS entry.
         53 => Ok(()), // Missing minimum helix diameters preserve fixed-size pocket helices.
         54 => Ok(()), // Helices without a saved clearance use the stepdown-derived default.
+        55 => {
+            migrate_helix_expressions(doc);
+            Ok(())
+        }
         46 => Ok(()), // Optional expression maps; old operations retain their literal values.
         39 => Ok(()), // Optional cylindrical fourth-axis wrap settings.
         36 => Ok(()), // Fixture bodies default to empty; clearances default to 5 mm.
         29 => Ok(()), // Additive Parallel finishing operations and surface bindings.
         28 => Ok(()), // Additive Bore operations and cylindrical geometry bindings.
         _ => Err(MigrationError::MissingStep { from }),
+    }
+}
+
+// Literal pitches are converted by the plunge deserializer, including cached operations.
+fn migrate_helix_expressions(doc: &mut Value) {
+    let Some(setups) = doc.get_mut("setups").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for setup in setups {
+        let Some(operations) = setup.get_mut("operations").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for operation in operations {
+            for (kind, path, old, radius, new) in [
+                (
+                    "Profile",
+                    "/plunge/Helix",
+                    "plungeB",
+                    "plungeA",
+                    "rampingAngle",
+                ),
+                (
+                    "Pocket",
+                    "/clear/plunge/Helix",
+                    "plungeB",
+                    "plungeA",
+                    "rampingAngle",
+                ),
+                (
+                    "Carve",
+                    "/plunge/Helix",
+                    "plungeB",
+                    "plungeA",
+                    "rampingAngle",
+                ),
+                (
+                    "Carve",
+                    "/clear/params/plunge/Helix",
+                    "clearPlungeB",
+                    "clearPlungeA",
+                    "clearRampingAngle",
+                ),
+            ] {
+                let Some(op) = operation.get_mut(kind) else {
+                    continue;
+                };
+                if op.pointer(path).is_none() {
+                    continue;
+                }
+                let Some(expressions) = op
+                    .get_mut("parameter_expressions")
+                    .and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                if let Some(Value::String(source)) = expressions.remove(old) {
+                    expressions.entry(new).or_insert_with(|| {
+                        Value::String(format!("rampAngleForPitch({radius}, ({source}))"))
+                    });
+                }
+            }
+        }
     }
 }
 

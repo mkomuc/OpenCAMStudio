@@ -64,6 +64,14 @@ pub enum OperationParameter {
     HelixDiameter,
     #[serde(rename = "minimumHelixDiameter")]
     MinimumHelixDiameter,
+    #[serde(rename = "rampingAngle")]
+    RampingAngle,
+    #[serde(rename = "rampTaperAngle")]
+    RampTaperAngle,
+    #[serde(rename = "clearRampingAngle")]
+    ClearRampingAngle,
+    #[serde(rename = "clearRampTaperAngle")]
+    ClearRampTaperAngle,
     #[serde(rename = "rampClearance")]
     RampClearance,
     #[serde(rename = "clearRampClearance")]
@@ -246,7 +254,7 @@ pub enum OperationParameter {
     StartY,
 }
 impl OperationParameter {
-    pub const ALL: [Self; 119] = [
+    pub const ALL: [Self; 123] = [
         Self::CuttingSpeed,
         Self::FeedPerTooth,
         Self::LiftHeight,
@@ -276,6 +284,10 @@ impl OperationParameter {
         Self::PlungeB,
         Self::HelixDiameter,
         Self::MinimumHelixDiameter,
+        Self::RampingAngle,
+        Self::RampTaperAngle,
+        Self::ClearRampingAngle,
+        Self::ClearRampTaperAngle,
         Self::RampClearance,
         Self::ClearRampClearance,
         Self::ClearStepdown,
@@ -398,6 +410,10 @@ impl OperationParameter {
             Self::PlungeB => "plungeB",
             Self::HelixDiameter => "helixDiameter",
             Self::MinimumHelixDiameter => "minimumHelixDiameter",
+            Self::RampingAngle => "rampingAngle",
+            Self::RampTaperAngle => "rampTaperAngle",
+            Self::ClearRampingAngle => "clearRampingAngle",
+            Self::ClearRampTaperAngle => "clearRampTaperAngle",
             Self::RampClearance => "rampClearance",
             Self::ClearRampClearance => "clearRampClearance",
             Self::ClearStepdown => "clearStepdown",
@@ -509,6 +525,34 @@ impl OperationParameter {
         if let Some((stored, stepdown, depth)) = self.ramp_clearance_parts(op) {
             return Some(stored.unwrap_or_else(|| Plunge::default_ramp_clearance(stepdown, depth)));
         }
+        if matches!(
+            self,
+            Self::RampingAngle
+                | Self::RampTaperAngle
+                | Self::ClearRampingAngle
+                | Self::ClearRampTaperAngle
+        ) {
+            let clearing = matches!(self, Self::ClearRampingAngle | Self::ClearRampTaperAngle);
+            let plunge = match (op, clearing) {
+                (Operation::Profile(o), false) => o.plunge,
+                (Operation::Pocket(o), false) => o.clear.plunge,
+                (Operation::Carve(o), false) => o.plunge,
+                (Operation::Carve(o), true) => o.clear?.params.plunge,
+                _ => return None,
+            };
+            let Plunge::Helix {
+                ramp_angle_deg,
+                taper_angle_deg,
+                ..
+            } = plunge
+            else {
+                return None;
+            };
+            return Some(match self {
+                Self::RampingAngle | Self::ClearRampingAngle => ramp_angle_deg,
+                _ => taper_angle_deg,
+            });
+        }
         match (op, self) {
             (_, Self::CuttingSpeed | Self::FeedPerTooth) => Some(0.),
             (Operation::Pocket(o), Self::LiftHeight) => Some(o.clear.lift_height),
@@ -556,7 +600,7 @@ impl OperationParameter {
             (Operation::Carve(o), Self::Feed) => Some(o.feed),
             (Operation::Carve(o), Self::PlungeFeed) => Some(o.plunge_feed),
             (Operation::Carve(o), Self::PlungeA) => Some(plunge_params(o.plunge).0),
-            (Operation::Carve(o), Self::PlungeB) => Some(plunge_params(o.plunge).1),
+            (Operation::Carve(o), Self::PlungeB) => plunge_secondary_value(o.plunge),
             (Operation::Carve(o), Self::ClearStepdown) => Some(o.clear?.params.stepdown),
             (Operation::Carve(o), Self::ClearOverlap) => Some(o.clear?.params.overlap * 100.0),
             (Operation::Carve(o), Self::ClearOffset) => Some(o.clear?.params.offset),
@@ -576,11 +620,11 @@ impl OperationParameter {
                 Some(plunge_params(o.clear?.params.plunge).0)
             }
             (Operation::Carve(o), Self::ClearPlungeB) => {
-                Some(plunge_params(o.clear?.params.plunge).1)
+                plunge_secondary_value(o.clear?.params.plunge)
             }
             (Operation::Profile(o), Self::Engagement) => Some(o.clearing.engagement),
             (Operation::Profile(o), Self::PlungeA) => Some(plunge_params(o.plunge).0),
-            (Operation::Profile(o), Self::PlungeB) => Some(plunge_params(o.plunge).1),
+            (Operation::Profile(o), Self::PlungeB) => plunge_secondary_value(o.plunge),
             (Operation::Pocket(o), Self::Depth) => Some(o.depth),
             (Operation::Pocket(o), Self::Stepdown) => Some(o.clear.stepdown),
             (Operation::Pocket(o), Self::MaximumStepover) => Some(o.maximum_stepover.unwrap_or(0.)),
@@ -596,7 +640,7 @@ impl OperationParameter {
             (Operation::Pocket(o), Self::LeadOverlap) => Some(o.clear.lead_overlap),
             (Operation::Pocket(o), Self::Engagement) => Some(o.clear.clearing.engagement),
             (Operation::Pocket(o), Self::PlungeA) => Some(plunge_params(o.clear.plunge).0),
-            (Operation::Pocket(o), Self::PlungeB) => Some(plunge_params(o.clear.plunge).1),
+            (Operation::Pocket(o), Self::PlungeB) => plunge_secondary_value(o.clear.plunge),
             (Operation::Pocket(o), Self::HelixDiameter | Self::MinimumHelixDiameter) => {
                 let Plunge::Helix { radius, .. } = o.clear.plunge else {
                     return None;
@@ -796,8 +840,12 @@ impl OperationParameter {
         matches!(plunge, Plunge::Helix { .. }).then_some((plunge.ramp_clearance(), stepdown, depth))
     }
 
-    pub fn ramp_clearance_default_source(self, op: &Operation) -> Option<&'static str> {
-        let (_, stepdown, _) = self.ramp_clearance_parts(op)?;
+    pub fn implicit_ramp_clearance_source(self, op: &Operation) -> Option<&'static str> {
+        let (stored, stepdown, _) = self.ramp_clearance_parts(op)?;
+        if stored.is_some() || self.expression(op).is_some() {
+            return None;
+        }
+        // Saved entries without a clearance keep their stepdown-based formula.
         Some(match (self, op) {
             (Self::ClearRampClearance, _)
                 if stepdown > 0.0 || Self::ClearStepdown.expression(op).is_some() =>
@@ -812,14 +860,6 @@ impl OperationParameter {
             }
             _ => "1.05 * depth",
         })
-    }
-
-    pub fn implicit_ramp_clearance_source(self, op: &Operation) -> Option<&'static str> {
-        let (stored, _, _) = self.ramp_clearance_parts(op)?;
-        if stored.is_some() || self.expression(op).is_some() {
-            return None;
-        }
-        self.ramp_clearance_default_source(op)
     }
 
     fn implicit_ramp_clearance_calculation(self, op: &Operation) -> Option<&'static str> {
@@ -895,6 +935,37 @@ impl OperationParameter {
         }
     }
     fn set_value(self, op: &mut Operation, value: f64) {
+        if matches!(
+            self,
+            Self::RampingAngle
+                | Self::RampTaperAngle
+                | Self::ClearRampingAngle
+                | Self::ClearRampTaperAngle
+        ) {
+            let clearing = matches!(self, Self::ClearRampingAngle | Self::ClearRampTaperAngle);
+            let plunge = match (op, clearing) {
+                (Operation::Profile(o), false) => &mut o.plunge,
+                (Operation::Pocket(o), false) => &mut o.clear.plunge,
+                (Operation::Carve(o), false) => &mut o.plunge,
+                (Operation::Carve(o), true) => match o.clear.as_mut() {
+                    Some(clear) => &mut clear.params.plunge,
+                    None => return,
+                },
+                _ => return,
+            };
+            if let Plunge::Helix {
+                ramp_angle_deg,
+                taper_angle_deg,
+                ..
+            } = plunge
+            {
+                match self {
+                    Self::RampingAngle | Self::ClearRampingAngle => *ramp_angle_deg = value,
+                    _ => *taper_angle_deg = value,
+                }
+            }
+            return;
+        }
         match (op, self) {
             (Operation::Profile(p), Self::RampClearance) => p.plunge.set_ramp_clearance(value),
             (Operation::Pocket(p), Self::RampClearance) => p.clear.plunge.set_ramp_clearance(value),
@@ -1687,6 +1758,8 @@ impl OperationParameter {
                 }
             }
             Self::PlungeB | Self::ClearPlungeB | Self::HelixDiameter => value <= 0.,
+            Self::RampingAngle | Self::ClearRampingAngle => !(0.0 < value && value < 90.0),
+            Self::RampTaperAngle | Self::ClearRampTaperAngle => !(0.0..180.0).contains(&value),
             _ => value < 0.,
         };
         if invalid {
@@ -1827,6 +1900,18 @@ impl Operation {
                 if pocket.minimum_helix_diameter.is_none() && !has_source(MinimumHelixDiameter) {
                     sources.insert(MinimumHelixDiameter.name().into(), "helixDiameter".into());
                 }
+            }
+        }
+        // Keep the legacy pitch variables available to formulas in saved projects.
+        for (angle, radius, pitch) in [
+            ("rampingAngle", "plungeA", "plungeB"),
+            ("clearRampingAngle", "clearPlungeA", "clearPlungeB"),
+        ] {
+            if sources.contains_key(angle) {
+                sources.insert(
+                    pitch.into(),
+                    format!("pitchForRampAngle({radius}, {angle})"),
+                );
             }
         }
         let speed_bound = bound(OperationParameter::CuttingSpeed);
@@ -2049,14 +2134,18 @@ fn set_lead_sweep(lead: &mut Lead, angle_deg: f64) {
 }
 
 /// Plunge parameters as `(a, b)` for the inspector: `(angle, —)` for ramp,
-/// `(radius, pitch)` for helix, `(angle, length)` for zig-zag, `(0, 0)` straight.
+/// `(radius, —)` for helix, `(angle, length)` for zig-zag, `(0, 0)` straight.
 fn plunge_params(plunge: Plunge) -> (f64, f64) {
     match plunge {
         Plunge::Straight => (0.0, 0.0),
         Plunge::Ramp { angle_deg } => (angle_deg, 0.0),
-        Plunge::Helix { radius, pitch, .. } => (radius, pitch),
+        Plunge::Helix { radius, .. } => (radius, 0.0),
         Plunge::ZigZag { length, angle_deg } => (angle_deg, length),
     }
+}
+
+fn plunge_secondary_value(plunge: Plunge) -> Option<f64> {
+    (!matches!(plunge, Plunge::Helix { .. })).then(|| plunge_params(plunge).1)
 }
 
 /// Set a lead's size (length/radius), keeping its kind.
@@ -2077,9 +2166,15 @@ fn set_plunge_params(plunge: Plunge, a: f64, b: f64) -> Plunge {
     match plunge {
         Plunge::Straight => Plunge::Straight,
         Plunge::Ramp { .. } => Plunge::Ramp { angle_deg: a },
-        Plunge::Helix { ramp_clearance, .. } => Plunge::Helix {
+        Plunge::Helix {
+            ramp_angle_deg,
+            taper_angle_deg,
+            ramp_clearance,
+            ..
+        } => Plunge::Helix {
             radius: a,
-            pitch: b,
+            ramp_angle_deg,
+            taper_angle_deg,
             ramp_clearance,
         },
         Plunge::ZigZag { .. } => Plunge::ZigZag {
@@ -2131,6 +2226,44 @@ mod tests {
             plunge: crate::Plunge::Straight,
         })
     }
+    #[test]
+    fn saved_helix_pitch_and_formulas_migrate_to_ramping_angle() {
+        let mut saved = serde_json::to_value(profile()).unwrap();
+        saved["Profile"]["plunge"] = serde_json::json!({
+            "Helix": { "radius": 2.0, "pitch": 1.0 }
+        });
+        let literal: Operation = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(
+            OperationParameter::RampingAngle.value(&literal),
+            Some(Plunge::helix_angle_from_pitch(2.0, 1.0))
+        );
+        assert_eq!(
+            OperationParameter::RampTaperAngle.value(&literal),
+            Some(0.0)
+        );
+
+        saved["Profile"]["parameter_expressions"] = serde_json::json!({
+            "plungeA": "tool_diameter / 3",
+            "plungeB": "tool_diameter / 4",
+            "feed": "plungeB * 100",
+        });
+        let mut doc = serde_json::json!({ "setups": [{ "operations": [saved] }] });
+        crate::migrate::document(&mut doc, 55).unwrap();
+        let mut op: Operation =
+            serde_json::from_value(doc["setups"][0]["operations"][0].take()).unwrap();
+        let tool = Tool {
+            number: op.tool(),
+            diameter: 12.0,
+            ..Default::default()
+        };
+        op.resolve_parameter_expressions(&[tool]).unwrap();
+        let Operation::Profile(op) = op else {
+            unreachable!()
+        };
+        assert_eq!(op.plunge, Plunge::helix_from_pitch(4.0, 3.0, None));
+        assert!((op.feed - 300.0).abs() < 1e-9);
+    }
+
     #[test]
     fn screenshot_formulas_follow_tool_and_numeric_overrides() {
         let mut op = profile();

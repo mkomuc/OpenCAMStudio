@@ -398,6 +398,7 @@ impl PocketStrategy {
         let guard =
             offset(std::slice::from_ref(&region), -first, JoinStyle::Round).unwrap_or_default();
         let helix = match PocketHelix::new(&guard, op.clear.plunge, op.minimum_helix_diameter) {
+            Ok(Some(helix)) if op.start.is_none() => Some(helix.centre_on_round_pocket(&region)),
             Ok(helix) => helix,
             Err(reason) => {
                 fail!("operation {}: pocket toolpath failed: {reason}", op.id)
@@ -1324,11 +1325,7 @@ mod tests {
                 offset: 0.0,
                 feed: 300.0,
                 plunge_feed: 100.0,
-                plunge: Plunge::Helix {
-                    radius: 1.0,
-                    pitch: 0.5,
-                    ramp_clearance: Some(0.0),
-                },
+                plunge: Plunge::helix_from_pitch(1.0, 0.5, Some(0.0)),
                 lead_overlap: 0.0,
                 lead_in: Lead::None,
                 lead_out: Lead::None,
@@ -1376,11 +1373,7 @@ mod tests {
         operation.clear.multiple_depths.enabled = false;
         operation.clear.adaptive_enabled = Some(adaptive);
         operation.clear.clearing.engagement = if adaptive { 2.4 } else { 0.0 };
-        operation.clear.plunge = Plunge::Helix {
-            radius,
-            pitch: 3.0,
-            ramp_clearance: Some(0.0),
-        };
+        operation.clear.plunge = Plunge::helix_from_pitch(radius, 3.0, Some(0.0));
         operation.clear.lead_in = Lead::Arc { radius: 0.6 };
         operation.clear.lead_out = Lead::Arc { radius: 0.6 };
         operation.finishing = cam_model::PocketFinishing {
@@ -1544,6 +1537,64 @@ mod tests {
     }
 
     #[test]
+    fn pocket_ramping_angle_holds_at_every_depth() {
+        let mut op = narrow_helix_operation(2.0, false);
+        op.finishing.enabled = false;
+        op.clear.multiple_depths.enabled = true;
+        op.clear.stepdown = 3.0;
+        let env = JobEnv {
+            heights: Heights::new(15.0, 5.0, 0.0),
+            tools: &tools(6.0),
+            stock: None,
+            spindle: cam_cldata::SpindleDir::Cw,
+        };
+        for ramp_angle_deg in [2.0_f64, 7.0] {
+            op.clear.plunge = Plunge::Helix {
+                radius: 2.0,
+                ramp_angle_deg,
+                taper_angle_deg: 0.0,
+                ramp_clearance: Some(3.15),
+            };
+            let result = PocketStrategy::new(op.clone()).compute(&env, &CancelToken::new());
+            assert!(!result.has_errors(), "{:?}", result.diagnostics);
+            result.program.validate().unwrap();
+            let mut previous = None;
+            let mut in_entry = false;
+            let mut floors = Vec::new();
+            for step in result.program.steps() {
+                match *step {
+                    Step::Arc {
+                        end,
+                        center,
+                        dir,
+                        tag,
+                        ..
+                    } if tag.kind == MoveKind::Plunge => {
+                        let from: cam_cldata::Point3 = previous.unwrap();
+                        let travel = cam_cldata::arc_sweep(from, end, center, dir)
+                            * (from.x - center.x).hypot(from.y - center.y);
+                        let slope = (from.z - end.z) / travel;
+                        assert!((slope.atan().to_degrees() - ramp_angle_deg).abs() < 1e-9);
+                        previous = Some(end);
+                        in_entry = true;
+                    }
+                    Step::Rapid { to, .. }
+                    | Step::Linear { to, .. }
+                    | Step::Arc { end: to, .. } => {
+                        if in_entry {
+                            floors.push(previous.unwrap().z);
+                        }
+                        previous = Some(to);
+                        in_entry = false;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(floors, [-3.0, -6.0, -7.8]);
+        }
+    }
+
+    #[test]
     fn concentric_pocket_uses_one_helix_above_the_entry_surface_per_depth() {
         let mut op = narrow_helix_operation(2.85, false);
         op.boundary = Contour::new(vec![
@@ -1558,11 +1609,7 @@ mod tests {
         op.clear.stepdown = 15.0;
         op.clear.lift_height = 0.2;
         op.clear.keep_tool_down = false;
-        op.clear.plunge = Plunge::Helix {
-            radius: 2.85,
-            pitch: 1.0,
-            ramp_clearance: None,
-        };
+        op.clear.plunge = Plunge::helix_from_pitch(2.85, 1.0, None);
         let env = JobEnv {
             heights: Heights::new(20.0, 5.0, 0.0),
             tools: &tools(6.0),

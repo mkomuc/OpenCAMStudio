@@ -164,16 +164,10 @@ impl CarveStrategy {
         let op = &self.op;
         let validate_clearance = || {
             op.plunge.validate_ramp_clearance()?;
-            let plunge = op.plunge.with_default_ramp_clearance(0.0, op.depth);
-            crate::emit::validate_helix_drop(
-                plunge,
-                plunge
-                    .ramp_clearance()
-                    .map_or(0.0, |z| z.min((env.heights.clearance - op.top).max(0.0)))
-                    + op.depth,
-            )?;
+            op.plunge.validate_helix()?;
             if let Some(clear) = &op.clear {
                 clear.params.plunge.validate_ramp_clearance()?;
+                clear.params.plunge.validate_helix()?;
             }
             Ok(())
         };
@@ -602,7 +596,7 @@ impl CarveStrategy {
 
             let depth = vtip_depth_for_half_width(alpha, tip_radius, w).min(op.depth);
             deepest = deepest.max(depth);
-            emit_rings(
+            if let Err(message) = emit_rings(
                 &mut body,
                 &mut st,
                 &rings,
@@ -613,7 +607,9 @@ impl CarveStrategy {
                 tags,
                 0.0,
                 &finished,
-            );
+            ) {
+                fail!("operation {}: {message}", op.id);
+            }
         }
 
         // --- pass 2: the floor ---
@@ -724,7 +720,7 @@ impl CarveStrategy {
                 };
                 let (guard, loops) = components.swap_remove(pick);
                 for pts in order_for_locality(loops, at) {
-                    emit_loop(
+                    if let Err(message) = emit_loop(
                         &mut body,
                         &mut st,
                         &pts,
@@ -734,7 +730,9 @@ impl CarveStrategy {
                         &env.heights,
                         tags,
                         &finished,
-                    );
+                    ) {
+                        fail!("operation {}: {message}", op.id);
+                    }
                     at = st.at.map(|(q, _)| q);
                 }
             }
@@ -820,7 +818,7 @@ fn emit_rings(
     tags: RingTags,
     min_perimeter: f64,
     finished: &FinishedFloor,
-) {
+) -> Result<(), String> {
     for poly in rings {
         // A hole in the offset result is a ring around an island (or the counter of a
         // letter): it is cut at the same depth, being the same distance from a boundary.
@@ -845,9 +843,10 @@ fn emit_rings(
                 heights,
                 tags,
                 finished,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Cut one closed loop at height `z`, linking to it without lifting where that is safe,
@@ -863,9 +862,9 @@ fn emit_loop(
     heights: &cam_model::Heights,
     tags: RingTags,
     finished: &FinishedFloor,
-) {
+) -> Result<(), String> {
     if contour.len() < 3 {
-        return;
+        return Ok(());
     }
     // When staying down, begin this loop at the point nearest where the tool already
     // is, so the link is as short as it can be — the operator's `start` then applies
@@ -961,7 +960,7 @@ fn emit_loop(
                         op.plunge_feed,
                         op.entry_feeds.ramp(op.feed),
                         tags.plunge,
-                    );
+                    )?;
                 }
                 None => {}
             }
@@ -1017,7 +1016,7 @@ fn emit_loop(
                         op.plunge_feed,
                         op.entry_feeds.ramp(op.feed),
                         tags.plunge,
-                    );
+                    )?;
                 }
             }
             st.lifts += 1;
@@ -1044,6 +1043,7 @@ fn emit_loop(
         }
     }
     st.guard = guard_next.to_vec();
+    Ok(())
 }
 
 /// The floor a clearing pass has already finished, and the height it sits at.
@@ -2346,11 +2346,7 @@ mod tests {
                 multiple_depths: Default::default(),
                 adaptive_enabled: None,
                 pocket_overlap: None,
-                plunge: Plunge::Helix {
-                    radius: 1.0,
-                    pitch: 0.5,
-                    ramp_clearance: Some(0.0),
-                },
+                plunge: Plunge::helix_from_pitch(1.0, 0.5, Some(0.0)),
                 ..Default::default()
             },
         });
@@ -2479,11 +2475,7 @@ mod tests {
         // Not only the ramp: a helix must reach the emitter too, and it arrives as arcs.
         let mut o = op(1.0);
         o.ring_step = 0.25;
-        o.plunge = Plunge::Helix {
-            radius: 0.5,
-            pitch: 0.25,
-            ramp_clearance: Some(0.0),
-        };
+        o.plunge = Plunge::helix_from_pitch(0.5, 0.25, Some(0.0));
         let r = run(o, vbit(90.0, 0.0));
         assert!(errors(&r).is_empty(), "{:?}", errors(&r));
         assert!(
