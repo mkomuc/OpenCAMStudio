@@ -2149,7 +2149,7 @@ fn drill_geometry_matches_diameters_and_orders_modeled_entries() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(cycles(&mut app), vec![(5., -1., -5.), (15., 1., -5.)]);
+    assert_eq!(cycles(&mut app), vec![(5., 1., -5.), (15., 1., -5.)]);
 
     let mut draft = app.operation(id).unwrap().clone();
     let Operation::Drill(drill) = &mut draft else {
@@ -2206,7 +2206,7 @@ fn drill_hole_height_defaults_and_offsets_follow_each_selected_face() {
         settings.definition(HeightPlaneKind::Bottom),
         &HeightDefinition::new(HeightReference::HoleBottom, 0.)
     );
-    settings.definition_mut(HeightPlaneKind::Top).offset = 0.25;
+    settings.definition_mut(HeightPlaneKind::Top).offset = 1.25;
     settings.definition_mut(HeightPlaneKind::Bottom).offset = -0.5;
     settings.definition_mut(HeightPlaneKind::Feed).reference = HeightReference::Disabled;
     app.apply_operation_height_settings(
@@ -2234,7 +2234,7 @@ fn drill_hole_height_defaults_and_offsets_follow_each_selected_face() {
             _ => None,
         })
         .collect();
-    assert_eq!(heights, vec![(0.25, -5.5), (-1.75, -4.5)]);
+    assert_eq!(heights, vec![(1.25, -5.5), (1., -4.5)]);
 }
 
 #[test]

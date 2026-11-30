@@ -241,6 +241,9 @@ impl App {
         settings.resolve(&document, &op)
     }
     pub(super) fn height_reference_selected(&mut self, plane: Plane, reference: Reference) {
+        if plane == Plane::Feed && !self.show_feed_height(self.parameter_operation()) {
+            return;
+        }
         if let Some(settings) = &mut self.height_draft {
             let d = settings.definition_mut(plane);
             if plane == Plane::Feed
@@ -257,6 +260,16 @@ impl App {
         self.focused_height = (reference != Reference::Disabled).then(|| plane_input_id(plane));
         self.height_reference_pick = None;
     }
+
+    fn show_feed_height(&self, operation: Option<&Operation>) -> bool {
+        // Keep a saved plane editable when opening a project created before
+        // Feed height was limited to the strategies that offer it.
+        operation.is_none_or(Operation::supports_feed_height)
+            || self.height_draft.as_ref().is_some_and(|settings| {
+                settings.definition(Plane::Feed).reference != Reference::Disabled
+            })
+    }
+
     pub(super) fn height_geometry_selected(&mut self, entity: EntityRef) {
         if let (Some(plane), Some(settings)) = (self.height_reference_pick, &mut self.height_draft)
         {
@@ -277,6 +290,7 @@ impl App {
         };
         let resolved = self.resolve_height_editor(id);
         let operation = self.current_operation(id);
+        let show_feed = self.show_feed_height(operation);
         let mut controls = column![row![
             help_wrap(
                 inspector_section_label("Reference planes and offsets").width(Length::Fill),
@@ -288,6 +302,9 @@ impl App {
         .spacing(8),]
         .spacing(10);
         for plane in Plane::ALL {
+            if plane == Plane::Feed && !show_feed {
+                continue;
+            }
             let d = settings.definition(plane);
             let enabled = d.reference != Reference::Disabled;
             let collapsed = !enabled || self.collapsed_heights.contains(&plane);
@@ -306,6 +323,10 @@ impl App {
             let heading = help_wrap(heading, illustrated_help::height_help(plane), self.tooltips);
             let mut section = column![heading].spacing(10);
             if !collapsed {
+                let mut options = Reference::options_for(plane, operation);
+                if !show_feed {
+                    options.retain(|reference| *reference != Reference::Plane(Plane::Feed));
+                }
                 section = section.push(
                     row![
                         help_wrap(
@@ -313,7 +334,7 @@ impl App {
                             illustrated_help::height_help(plane),
                             self.tooltips
                         ),
-                        super::height_reference::picker(plane, d.reference, operation)
+                        super::height_reference::picker(plane, d.reference, options.clone())
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -359,15 +380,12 @@ impl App {
                                 .size(11)
                                 .color(INSPECTOR_MUTED),
                         );
-                        for reference in Reference::options_for(plane, operation)
-                            .into_iter()
-                            .filter(|r| {
-                                !matches!(
-                                    r,
-                                    Reference::Disabled | Reference::Highest | Reference::Lowest
-                                )
-                            })
-                        {
+                        for reference in options.into_iter().filter(|r| {
+                            !matches!(
+                                r,
+                                Reference::Disabled | Reference::Highest | Reference::Lowest
+                            )
+                        }) {
                             section = section.push(
                                 checkbox(d.sources.contains(&reference))
                                     .label(reference.to_string())
@@ -599,24 +617,74 @@ mod tests {
     }
 
     #[test]
-    fn saved_disabled_feed_enables_from_top_and_defaults_clear_cached_reference() {
+    fn default_disabled_feed_enables_from_top_and_defaults_clear_cached_reference() {
         let (mut app, _) = App::new();
-        let mut settings = OperationHeightSettings::default();
-        settings.definition_mut(Plane::Feed).reference = Reference::Disabled;
-        app.height_draft = Some(settings);
-        let _ = app.update(Message::HeightFeedEnabled(true));
+        let _ = app.update(Message::HeightDefaults);
         assert_eq!(
             app.height_draft
                 .as_ref()
                 .unwrap()
                 .definition(Plane::Feed)
                 .reference,
-            Reference::Plane(Plane::Top)
+            Reference::Disabled
+        );
+        let _ = app.update(Message::HeightFeedEnabled(true));
+        assert_eq!(
+            app.edited_height_settings()
+                .unwrap()
+                .definition(Plane::Feed),
+            &cam_model::HeightDefinition::new(Reference::Plane(Plane::Top), 5.)
         );
         app.height_reference_selected(Plane::Feed, Reference::ModelTop);
         let _ = app.update(Message::HeightFeedEnabled(false));
         let _ = app.update(Message::HeightDefaults);
         assert!(app.height_disabled_feed_reference.is_none());
         assert_eq!(app.height_draft, Some(OperationHeightSettings::default()));
+    }
+
+    #[test]
+    fn feed_height_control_follows_the_strategy_and_allows_editing_saved_planes() {
+        let (mut app, _) = App::new();
+        for kind in [
+            OpKind::Profile,
+            OpKind::Drill,
+            OpKind::Face,
+            OpKind::Chamfer,
+            OpKind::Engrave,
+            OpKind::Carve,
+        ] {
+            let operation = app.controller.operation_template(kind, 0);
+            assert!(app.show_feed_height(Some(&operation)), "{kind:?}");
+        }
+        let Operation::Pocket(mut pocket) = app.controller.operation_template(OpKind::Pocket, 0)
+        else {
+            panic!("expected a Pocket operation");
+        };
+        pocket.clear.adaptive_enabled = Some(false);
+        assert!(app.show_feed_height(Some(&Operation::Pocket(pocket.clone()))));
+        pocket.clear.adaptive_enabled = Some(true);
+        assert!(!app.show_feed_height(Some(&Operation::Pocket(pocket))));
+
+        for kind in [
+            OpKind::Adaptive,
+            OpKind::Parallel,
+            OpKind::Spiral,
+            OpKind::Bore,
+            OpKind::Thread,
+        ] {
+            app.operation_draft = Some(app.controller.operation_template(kind, 0));
+            let _ = app.update(Message::HeightDefaults);
+            let _ = app.update(Message::HeightFeedEnabled(true));
+            assert!(!app.show_feed_height(app.parameter_operation()), "{kind:?}");
+
+            app.height_draft
+                .as_mut()
+                .unwrap()
+                .definition_mut(Plane::Feed)
+                .reference = Reference::Plane(Plane::Top);
+            assert!(app.show_feed_height(app.parameter_operation()));
+            let _ = app.update(Message::HeightFeedEnabled(false));
+            assert!(!app.show_feed_height(app.parameter_operation()));
+        }
     }
 }

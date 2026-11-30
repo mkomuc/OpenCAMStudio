@@ -3655,7 +3655,7 @@ mod tests {
             let heights = app.resolve_height_editor(id).unwrap();
             assert_eq!(heights.top, 76.);
             assert_eq!(heights.bottom, 25. + custom_offset);
-            assert_eq!(heights.feed, Some(81.));
+            assert_eq!(heights.feed, None);
             assert_eq!(heights.retract, 81.);
             assert_eq!(heights.clearance, 91.);
             if custom_offset == 0. {
@@ -3745,6 +3745,7 @@ mod tests {
             .depth();
         // Simulate the defaults persisted by the version that created cnc_test.ocam.
         let settings = app.height_draft.as_mut().unwrap();
+        *settings.definition_mut(P::Feed) = HeightDefinition::new(R::Plane(P::Top), 5.);
         *settings.definition_mut(P::Top) = HeightDefinition::new(R::SelectedContours, 0.);
         *settings.definition_mut(P::Bottom) = HeightDefinition::new(R::Plane(P::Top), -depth);
         app.height_offsets.insert(P::Bottom, fmt_num(-depth));
@@ -3758,6 +3759,7 @@ mod tests {
         assert!(app.geometry_editor.is_none(), "{}", app.status);
         let heights = app.resolve_height_editor(id).unwrap();
         assert_eq!((heights.top, heights.bottom), (76., 25.));
+        assert_eq!(heights.feed, Some(81.));
     }
 
     #[test]
@@ -3789,7 +3791,7 @@ mod tests {
         let heights = app.resolve_height_editor(id).unwrap();
         assert!((heights.top - 76.).abs() < 1e-5, "{heights:?}");
         assert!((heights.bottom - 25.).abs() < 1e-5, "{heights:?}");
-        assert!((heights.feed.unwrap() - 81.).abs() < 1e-5, "{heights:?}");
+        assert_eq!(heights.feed, None);
         assert!((heights.retract - 81.).abs() < 1e-5, "{heights:?}");
         assert!((heights.clearance - 91.).abs() < 1e-5, "{heights:?}");
         assert_eq!(app.controller.document(), &before);

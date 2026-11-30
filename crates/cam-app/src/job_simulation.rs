@@ -893,6 +893,41 @@ mod tests {
         app
     }
 
+    #[test]
+    fn fanuc_drill_cycle_posts_the_entry_plane_and_retracts_above_it() {
+        use cam_model::{
+            HeightDefinition, HeightPlaneKind as P, HeightReference as R, OperationHeightSettings,
+        };
+
+        let mut app = drilled_blank();
+        app.set_post_kind(cam_post::PostKind::Fanuc);
+        let mut settings = OperationHeightSettings::for_operation(app.operation(1).unwrap());
+        for (reference, expected_r) in [(R::Plane(P::Top), 1.), (R::Disabled, 0.)] {
+            *settings.definition_mut(P::Feed) = HeightDefinition::new(reference, 1.);
+            app.edit_setup(|setup| {
+                setup.height_settings.insert(1, settings.clone());
+            });
+            let outcome = app.run(&CancelToken::new());
+            assert!(outcome.collisions.is_empty(), "{:?}", outcome.collisions);
+            let nc = app.export_nc().unwrap();
+            let r = nc
+                .lines()
+                .find(|line| line.contains("G81"))
+                .and_then(|line| {
+                    line.split_ascii_whitespace()
+                        .find_map(|word| word.strip_prefix('R'))
+                })
+                .and_then(|value| value.parse::<f64>().ok());
+            assert_eq!(r, Some(expected_r), "{nc}");
+            assert!(
+                nc.lines()
+                    .skip_while(|line| !line.contains("G80"))
+                    .any(|line| line.contains("G0 Z5.")),
+                "{nc}"
+            );
+        }
+    }
+
     fn add_fixture(app: &mut AppController, bounds: [[f64; 3]; 2]) -> u64 {
         use cam_model::*;
         app.add_cad_asset(
@@ -1292,6 +1327,7 @@ mod tests {
                 },
             })];
             let mut settings = OperationHeightSettings::default();
+            *settings.definition_mut(P::Feed) = HeightDefinition::new(R::Plane(P::Top), 5.);
             *settings.definition_mut(P::Top) = HeightDefinition::new(R::Origin, 0.);
             *settings.definition_mut(P::Bottom) = HeightDefinition::new(R::Plane(P::Top), -4.);
             setup.height_settings.insert(1, settings);

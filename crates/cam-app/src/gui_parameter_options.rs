@@ -325,10 +325,13 @@ settings! {
     HEIGHT_FEED: Reference = "feedReference", |op| height_reference(Plane::Feed, op), |value| Message::HeightReferenceChanged(Plane::Feed, value);
     HEIGHT_TOP: Reference = "topReference", |op| height_reference(Plane::Top, op), |value| Message::HeightReferenceChanged(Plane::Top, value);
     HEIGHT_BOTTOM: Reference = "bottomReference", |op| height_reference(Plane::Bottom, op), |value| Message::HeightReferenceChanged(Plane::Bottom, value);
-    HEIGHT_FEED_ENABLED: bool = "feedHeightEnabled", |op| Some(height_reference(Plane::Feed, op) != Some(Reference::Disabled)), Message::HeightFeedEnabled;
+    HEIGHT_FEED_ENABLED: bool = "feedHeightEnabled", |op| height_reference(Plane::Feed, op).map(|reference| reference != Reference::Disabled), Message::HeightFeedEnabled;
 }
 
 fn height_reference(plane: Plane, operation: &Operation) -> Option<Reference> {
+    if plane == Plane::Feed && !operation.supports_feed_height() {
+        return None;
+    }
     Some(
         OperationHeightSettings::for_operation(operation)
             .definition(plane)
@@ -515,7 +518,8 @@ impl App {
                 Operation::Carve(c),
             ) => c.clear.is_some(),
             (Message::HeightReferenceChanged(plane, reference), op) => {
-                Reference::options_for(*plane, Some(op)).contains(reference)
+                (*reference != Reference::Plane(Plane::Feed) || op.supports_feed_height())
+                    && Reference::options_for(*plane, Some(op)).contains(reference)
             }
             (Message::ProfileCompChanged(Comp::Control), _) => {
                 self.controller.post_kind().supports_cutter_comp()

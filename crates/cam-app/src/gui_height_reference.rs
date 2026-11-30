@@ -67,9 +67,8 @@ fn label<M: 'static>(reference: Reference) -> Element<'static, M> {
 pub(super) fn picker(
     plane: Plane,
     selected: Reference,
-    operation: Option<&Operation>,
+    options: Vec<Reference>,
 ) -> Element<'static, Message> {
-    let options = Reference::options_for(plane, operation);
     let setting = parameter_options::height_reference_setting(plane);
     let widget = icon_picker::picker(
         menu_id(plane),

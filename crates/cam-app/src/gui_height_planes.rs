@@ -908,8 +908,10 @@ mod tests {
         let (mut app, id) = operation_editor();
         let camera = OrbitCamera::framed([0., 0., -10.], [100., 80., 25.]);
         let preview = app.height_preview(camera, 0.).unwrap();
-        assert_eq!(preview.planes.len(), 5);
+        assert_eq!(preview.planes.len(), 4);
+        assert!(preview.planes.iter().all(|p| p.name != "Feed"));
         assert!(preview.planes.iter().all(|p| !p.active));
+        let _ = app.update(Message::HeightFeedEnabled(true));
         let _ = app.update(Message::HeightOffsetChanged(P::Clearance, "23.5".into()));
         let preview = app.height_preview(camera, 0.).unwrap();
         assert_eq!(preview.planes.len(), 5);

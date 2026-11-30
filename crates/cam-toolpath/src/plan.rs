@@ -5,8 +5,8 @@
 //! job-level machine control — tool changes, spindle, coolant — and splices the
 //! operation fragments together in order.
 
-use cam_cldata::{Coolant, MoveKind, Point3, Program, SpindleDir, Step, Tag};
-use cam_model::{Document, Operation};
+use cam_cldata::{Coolant, DrillCycle, MoveKind, Point3, Program, SpindleDir, Step, Tag};
+use cam_model::{Document, Operation, ResolvedOperationHeights};
 
 use crate::{
     AdaptiveStrategy, CancelToken, CarveStrategy, ChamferStrategy, Diagnostic, DrillStrategy,
@@ -701,19 +701,7 @@ fn build_job_with_compute_and_progress(
             )
         };
         if let Some(Ok(heights)) = configured {
-            if let Some(feed_z) = heights.feed {
-                // A contour can be below the stock top (for example an underside
-                // loop). Its feed plane does not prove the material above it is
-                // clear. Only turn the approach into a rapid through known air.
-                let air_floor = feed_z.max(heights.stock_top);
-                match apply_feed_height(&result.program, air_floor, operation) {
-                    Ok(program) => result.program = program,
-                    Err(reason) => {
-                        result.program = Program::new();
-                        result.diagnostics.push(Diagnostic::error(reason));
-                    }
-                }
-            }
+            apply_operation_approach(&mut result.program, heights, env.heights.retract, operation);
         }
         let failed = result.has_errors();
         let cancelled = result.cancelled || cancel.is_cancelled();
@@ -1307,12 +1295,12 @@ fn compute_indexed_cuts(
             },
             true,
         );
-        if let Some(feed) = cut.heights.feed {
-            match apply_feed_height(&result.program, feed.max(cut.heights.stock_top), operation) {
-                Ok(program) => result.program = program,
-                Err(reason) => result.diagnostics.push(Diagnostic::error(reason)),
-            }
-        }
+        apply_operation_approach(
+            &mut result.program,
+            cut.heights,
+            local.heights.retract,
+            operation,
+        );
         let failed = result.has_errors();
         combined
             .diagnostics
@@ -1454,16 +1442,149 @@ fn compute_at_heights(
     result
 }
 
-/// Separate the air approach from the feed descent at the configured feed plane.
-/// Drilling cycles are expanded when their feed plane differs from their retract
-/// plane, because canned cycles share those planes on several target controls.
-fn apply_feed_height(
-    program: &Program,
-    feed_z: f64,
+fn apply_operation_approach(
+    program: &mut Program,
+    heights: ResolvedOperationHeights,
+    retract: f64,
     operation: &Operation,
-) -> Result<Program, String> {
-    let peck_reentry = matches!(operation, Operation::Drill(drill)
-        if drill.cycle.mode.is_some_and(cam_model::DrillCycleMode::pecks));
+) {
+    // A reference below the stock surface does not establish that the
+    // material above it has been cleared.
+    let feed = heights.feed.map(|z| z.max(heights.stock_top));
+    match (operation, feed) {
+        (Operation::Drill(drill), feed)
+            if drill
+                .cycle
+                .mode
+                .is_some_and(cam_model::DrillCycleMode::pecks) =>
+        {
+            apply_peck_approach(program, retract, feed, heights.stock_top.max(heights.top));
+        }
+        (Operation::Drill(_), feed) => apply_drill_cycle_approach(program, feed, heights.stock_top),
+        (_, Some(feed)) => *program = apply_feed_height(program, feed, operation),
+        (_, None) => rapid_to_entry(program, heights.stock_top.max(heights.top)),
+    }
+}
+
+fn apply_drill_cycle_approach(program: &mut Program, feed: Option<f64>, stock_top: f64) {
+    for step in std::mem::take(&mut program.steps) {
+        let Step::Drill(mut cycle) = step else {
+            program.push(step);
+            continue;
+        };
+        let entry = feed
+            .unwrap_or(stock_top.min(cycle.retract))
+            .max(cycle.z_top);
+        let travel = cycle.retract.max(entry);
+        cycle.z_top = entry;
+        cycle.retract = entry;
+        if travel == entry {
+            program.push(Step::Drill(cycle));
+            continue;
+        }
+        // Keep a canned cycle at the feed plane and make travel between
+        // holes explicit at the higher retract plane.
+        for [x, y] in std::mem::take(&mut cycle.points) {
+            let to = Point3::new(x, y, travel);
+            program.push(Step::Rapid {
+                to,
+                tag: Tag {
+                    kind: MoveKind::Link,
+                    ..cycle.tag
+                },
+            });
+            program.push(Step::Drill(DrillCycle {
+                points: vec![[x, y]],
+                ..cycle.clone()
+            }));
+            program.push(Step::Rapid {
+                to,
+                tag: Tag {
+                    kind: MoveKind::Retract,
+                    ..cycle.tag
+                },
+            });
+        }
+    }
+}
+
+fn apply_peck_approach(program: &mut Program, retract: f64, feed: Option<f64>, stock_top: f64) {
+    let entry = feed.unwrap_or(stock_top.min(retract));
+    let travel = retract.max(entry);
+    let mut steps = std::mem::take(&mut program.steps).into_iter().peekable();
+    while let Some(step) = steps.next() {
+        let step = match step {
+            Step::Rapid { mut to, tag } if tag.kind == MoveKind::Link => {
+                if to.z == retract {
+                    // Above a new hole, traverse at the travel plane first.
+                    to.z = travel;
+                    if entry < travel {
+                        program.push(Step::Rapid { to, tag });
+                        to.z = entry;
+                    }
+                }
+                Step::Rapid { to, tag }
+            }
+            Step::Rapid { mut to, tag } if tag.kind == MoveKind::Retract => {
+                to.z = match steps.peek() {
+                    Some(Step::Rapid { to: next, tag })
+                        if tag.kind == MoveKind::Link && next.z < retract =>
+                    {
+                        entry
+                    }
+                    Some(Step::Linear { tag, .. }) if tag.kind == MoveKind::Plunge => {
+                        to.z.min(entry)
+                    }
+                    _ if to.z == retract => travel,
+                    _ => to.z,
+                };
+                Step::Rapid { to, tag }
+            }
+            other => other,
+        };
+        program.push(step);
+    }
+}
+
+/// With Feed height off, keep the generated entry geometry and use rapid
+/// motion for any vertical plunge segment that is above the stock and cut top.
+fn rapid_to_entry(program: &mut Program, air_floor: f64) {
+    let mut steps = std::mem::take(&mut program.steps).into_iter().peekable();
+    while let Some(step) = steps.next() {
+        if let (Step::Rapid { to: from, .. }, Some(Step::Linear { to, tag, .. })) =
+            (&step, steps.peek())
+        {
+            if tag.kind == MoveKind::Plunge
+                && axial_descent(*from, *to)
+                && from.z > air_floor + 1e-9
+            {
+                let approach = Point3::new(to.x, to.y, air_floor.max(to.z));
+                let link = Tag {
+                    kind: MoveKind::Link,
+                    ..*tag
+                };
+                let approach_reaches_target = approach.z == to.z;
+                program.push(step);
+                program.push(Step::Rapid {
+                    to: approach,
+                    tag: link,
+                });
+                if approach_reaches_target {
+                    steps.next();
+                }
+                continue;
+            }
+        }
+        program.push(step);
+    }
+}
+
+fn axial_descent(from: Point3, to: Point3) -> bool {
+    (from.x - to.x).abs() < 1e-9 && (from.y - to.y).abs() < 1e-9 && to.z < from.z
+}
+
+/// Separate the air approach from the feed descent at the configured feed plane.
+fn apply_feed_height(program: &Program, feed_z: f64, operation: &Operation) -> Program {
     let plunge = match operation {
         Operation::Profile(o) => o.plunge_feed,
         Operation::Pocket(o) => o.clear.plunge_feed,
@@ -1478,85 +1599,11 @@ fn apply_feed_height(
         Operation::Engrave(o) => o.plunge_feed,
         Operation::Carve(o) => o.plunge_feed,
     };
-    let mut expanded = Program::new();
-    for step in program.steps() {
-        if let Step::Drill(c) = step {
-            if (c.retract - feed_z).abs() > 1e-9 {
-                let entry = feed_z.min(c.retract);
-                for &[x, y] in &c.points {
-                    expanded.push(Step::Rapid {
-                        to: Point3::new(x, y, c.retract.max(feed_z)),
-                        tag: Tag {
-                            kind: MoveKind::Link,
-                            ..c.tag
-                        },
-                    });
-                    expanded.push(Step::Rapid {
-                        to: Point3::new(x, y, entry),
-                        tag: Tag {
-                            kind: MoveKind::Link,
-                            ..c.tag
-                        },
-                    });
-                    let mut previous = c.z_top;
-                    let peck = c.peck.unwrap_or(c.z_top - c.depth);
-                    let count = ((c.z_top - c.depth) / peck).ceil();
-                    // Strategy validation bounds the interval; cap expansion against
-                    // malicious/tiny peck settings, matching the post's own bound.
-                    if !count.is_finite() || count * c.points.len() as f64 > 100_000. {
-                        return Err(
-                            "Feed-height drilling exceeds 100000 pecks; increase the peck depth"
-                                .into(),
-                        );
-                    }
-                    for index in 1..=count as usize {
-                        let z = (c.z_top - index as f64 * peck).max(c.depth);
-                        if index > 1 {
-                            expanded.push(Step::Rapid {
-                                to: Point3::new(x, y, (previous + 0.5).min(entry)),
-                                tag: Tag {
-                                    kind: MoveKind::Link,
-                                    ..c.tag
-                                },
-                            });
-                        }
-                        expanded.push(Step::Linear {
-                            to: Point3::new(x, y, z),
-                            feed: c.feed,
-                            tag: c.tag,
-                        });
-                        if z <= c.depth {
-                            if let Some(seconds) = c.dwell {
-                                expanded.push(Step::Dwell { seconds });
-                            }
-                        }
-                        expanded.push(Step::Rapid {
-                            to: Point3::new(x, y, c.retract.max(feed_z)),
-                            tag: Tag {
-                                kind: MoveKind::Retract,
-                                ..c.tag
-                            },
-                        });
-                        previous = z;
-                    }
-                }
-                continue;
-            }
-        }
-        expanded.push(step.clone());
-    }
     let mut out = Program::new();
     let mut previous: Option<Point3> = None;
-    for step in expanded.steps() {
+    for step in program.steps() {
         match (previous, step) {
-            (Some(from), Step::Rapid { to, tag })
-                if (from.x - to.x).abs() < 1e-9
-                    && (from.y - to.y).abs() < 1e-9
-                    && to.z < from.z
-                    && to.z < feed_z
-                    // An explicit peck has already drilled its re-entry segment.
-                    && !(peck_reentry && tag.kind == MoveKind::Link) =>
-            {
+            (Some(from), Step::Rapid { to, tag }) if axial_descent(from, *to) && to.z < feed_z => {
                 if from.z > feed_z {
                     out.push(Step::Rapid {
                         to: Point3::new(to.x, to.y, feed_z),
@@ -1577,9 +1624,7 @@ fn apply_feed_height(
             }
             (Some(from), Step::Linear { to, feed, tag })
                 if matches!(tag.kind, MoveKind::Plunge | MoveKind::Link)
-                    && (from.x - to.x).abs() < 1e-9
-                    && (from.y - to.y).abs() < 1e-9
-                    && to.z < from.z
+                    && axial_descent(from, *to)
                     && from.z > feed_z =>
             {
                 out.push(Step::Rapid {
@@ -1603,7 +1648,7 @@ fn apply_feed_height(
             _ => previous,
         };
     }
-    Ok(out)
+    out
 }
 
 /// One operation, computed and ready to be emitted. The fragment's coordinates are in
@@ -3655,15 +3700,18 @@ mod tests {
 
     #[test]
     fn reference_heights_drive_cutting_limits_and_independent_feed_with_pecks_and_dwell() {
-        use cam_model::{HeightPlaneKind as P, HeightReference as R, OperationHeightSettings};
+        use cam_model::{
+            HeightDefinition, HeightPlaneKind as P, HeightReference as R, OperationHeightSettings,
+        };
         let mut doc = document(1);
         if let Operation::Drill(op) = &mut doc.setup_mut().operations[0] {
             op.depth = 4.;
             op.peck = Some(1.);
             op.dwell = Some(0.25);
+            op.points.push([12., 10.]);
         }
         let mut settings = OperationHeightSettings::default();
-        settings.definition_mut(P::Feed).offset = 2.;
+        *settings.definition_mut(P::Feed) = HeightDefinition::new(R::Plane(P::Top), 2.);
         settings.definition_mut(P::Bottom).offset = -0.5;
         doc.setup_mut().height_settings.insert(0, settings);
         let result = build_job(&doc, 1000., SpindleDir::Cw, None, 50., &CancelToken::new());
@@ -3673,35 +3721,27 @@ mod tests {
             "{:?}",
             result.diagnostics
         );
-        assert!(!result
+        let cycles: Vec<_> = result
             .program
             .steps()
             .iter()
-            .any(|s| matches!(s, Step::Drill(_))));
-        assert!(result
-            .program
-            .steps()
-            .iter()
-            .any(|s| matches!(s,Step::Linear{to,..} if to.z == -4.5)));
-        assert!(result
-            .program
-            .steps()
-            .iter()
-            .any(|s| matches!(s,Step::Dwell{seconds} if *seconds == 0.25)));
-        let mut previous = None;
-        for step in result.program.steps() {
-            match step {
-                Step::Rapid { to, .. } => {
-                    if let Some(from) = previous {
-                        assert!(
-                            to.z >= from || to.z >= 2.,
-                            "rapid descended below feed height"
-                        );
-                    }
-                    previous = Some(to.z);
-                }
-                Step::Linear { to, .. } => previous = Some(to.z),
-                _ => {}
+            .enumerate()
+            .filter_map(|(i, step)| match step {
+                Step::Drill(cycle) => Some((i, cycle)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cycles.len(), 2);
+        for (i, cycle) in cycles {
+            assert_eq!(cycle.points.len(), 1);
+            assert_eq!((cycle.z_top, cycle.retract, cycle.depth), (2., 2., -4.5));
+            assert_eq!((cycle.peck, cycle.dwell), (Some(1.), Some(0.25)));
+            let [x, y] = cycle.points[0];
+            for step in [i - 1, i + 1] {
+                assert!(
+                    matches!(result.program.steps()[step], Step::Rapid { to, .. }
+                    if to == Point3::new(x, y, 5.))
+                );
             }
         }
         doc.setup_mut()
@@ -3710,18 +3750,26 @@ mod tests {
             .unwrap()
             .definition_mut(P::Feed)
             .reference = R::Disabled;
+        doc.setup_mut().stock = cam_model::Stock::FixedBox {
+            size: [10., 10., 5.],
+            model_position: [0., 0., 0.],
+        };
+        let stock_top = doc.stock_bounds_for(doc.setup()).1[2];
         let result = build_job(&doc, 1000., SpindleDir::Cw, None, 50., &CancelToken::new());
         assert_eq!(result.completion, JobCompletion::Complete);
         assert!(result
             .program
             .steps()
             .iter()
-            .any(|s| matches!(s,Step::Drill(c) if c.depth == -4.5)));
+            .any(|s| matches!(s, Step::Drill(c) if c.z_top == stock_top && c.depth == -4.5)));
     }
 
     #[test]
     fn explicit_peck_drilling_keeps_cutting_feed_on_entry_and_rapid_reentry() {
-        use cam_model::{DrillCycleMode, HeightPlaneKind as P, OperationHeightSettings};
+        use cam_model::{
+            DrillCycleMode, HeightDefinition, HeightPlaneKind as P, HeightReference as R,
+            OperationHeightSettings,
+        };
         let mut doc = document(1);
         let Operation::Drill(drill) = &mut doc.setup_mut().operations[0] else {
             panic!()
@@ -3729,7 +3777,7 @@ mod tests {
         drill.set_cycle_mode(DrillCycleMode::DeepDrilling);
         drill.depth = 3.0;
         let mut settings = OperationHeightSettings::default();
-        settings.definition_mut(P::Feed).offset = 1.0;
+        *settings.definition_mut(P::Feed) = HeightDefinition::new(R::Plane(P::Top), 1.);
         doc.setup_mut().height_settings.insert(0, settings);
 
         let result = build_job(&doc, 1000., SpindleDir::Cw, None, 50., &CancelToken::new());
@@ -3741,19 +3789,63 @@ mod tests {
         );
         let mut feed_depths = Vec::new();
         let mut resume = Vec::new();
+        let mut retracts = Vec::new();
         for step in result.program.steps() {
             match step {
                 Step::Linear { to, tag, .. } if tag.kind == MoveKind::Plunge => {
                     feed_depths.push(to.z)
                 }
-                Step::Rapid { to, tag } if tag.kind == MoveKind::Link && to.z < 0.0 => {
+                Step::Rapid { to, tag } if tag.kind == MoveKind::Link && to.z < 0. => {
                     resume.push(to.z)
                 }
+                Step::Rapid { to, tag } if tag.kind == MoveKind::Retract => retracts.push(to.z),
                 _ => {}
             }
         }
         assert_eq!(feed_depths, [-0.75, -1.5, -2.25, -3.0]);
         assert_eq!(resume, [-0.25, -1.0, -1.75]);
+        assert_eq!(&retracts[..4], [1., 1., 1., 5.]);
+    }
+
+    #[test]
+    fn disabled_feed_rapids_through_air_to_the_generated_entry() {
+        let link = Tag::new(0, MoveKind::Link);
+        let plunge = Tag::new(0, MoveKind::Plunge);
+        let mut program = Program {
+            steps: vec![
+                Step::Rapid {
+                    to: Point3::new(4., 4., 9.),
+                    tag: link,
+                },
+                Step::Linear {
+                    to: Point3::new(4., 4., 3.),
+                    feed: 100.,
+                    tag: plunge,
+                },
+                Step::Linear {
+                    to: Point3::new(8., 4., -1.),
+                    feed: 150.,
+                    tag: plunge,
+                },
+            ],
+        };
+        let ramp = program.steps()[2].clone();
+        rapid_to_entry(&mut program, 0.);
+        assert!(
+            matches!(program.steps(), [Step::Rapid { .. }, Step::Rapid { to, .. }, entry]
+            if to.z == 3. && *entry == ramp)
+        );
+
+        program.steps[2] = Step::Linear {
+            to: Point3::new(4., 4., -1.),
+            feed: 100.,
+            tag: plunge,
+        };
+        rapid_to_entry(&mut program, 0.);
+        assert!(
+            matches!(program.steps(), [_, _, Step::Rapid { to, .. }, Step::Linear { feed, .. }]
+            if to.z == 0. && *feed == 100.)
+        );
     }
 
     #[test]
@@ -3777,7 +3869,7 @@ mod tests {
                 },
             ],
         };
-        let approach = apply_feed_height(&program, 14., &operation).unwrap();
+        let approach = apply_feed_height(&program, 14., &operation);
         assert!(
             matches!(approach.steps().last(), Some(Step::Linear { tag, .. })
             if tag.kind == MoveKind::Plunge && tag.pattern_id == Some(2)
@@ -3814,10 +3906,12 @@ mod tests {
 
     #[test]
     fn feed_height_edits_reuse_strategy_fragments_but_rebuild_the_approach() {
-        use cam_model::{HeightPlaneKind as P, OperationHeightSettings};
+        use cam_model::{
+            HeightDefinition, HeightPlaneKind as P, HeightReference as R, OperationHeightSettings,
+        };
         let mut doc = document(1);
         let mut settings = OperationHeightSettings::default();
-        settings.definition_mut(P::Feed).offset = 2.;
+        *settings.definition_mut(P::Feed) = HeightDefinition::new(R::Plane(P::Top), 2.);
         doc.setup_mut().height_settings.insert(0, settings);
         let mut cache = crate::OperationCache::default();
         fn request(doc: &Document) -> PlanRequest<'_> {

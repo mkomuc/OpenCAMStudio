@@ -340,7 +340,9 @@ fn expand_pecks(
             if finished || full_retract || accumulated {
                 program.push(rapid(Point3::new(x, y, cycle.retract), MoveKind::Retract));
                 if !finished {
-                    let resume = (target + REENTRY_CLEARANCE).min(cycle.retract);
+                    // Above the hole top the tool has already cleared the
+                    // approach. A peck resumes at or below that top.
+                    let resume = (target + REENTRY_CLEARANCE).min(cycle.z_top);
                     program.push(rapid(Point3::new(x, y, resume), MoveKind::Link));
                 }
                 last_full_retract = target;
