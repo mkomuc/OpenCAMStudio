@@ -452,7 +452,7 @@ fn build_job_with_compute_and_progress(
         }
     }
 
-    // Every use of this value assumes it is *above* the work: `lift_to_tool_change`
+    // Every use of this value assumes it is *above* the work: `retract_for_travel`
     // is named for what it is supposed to do, and the cross that follows travels at
     // it. Nothing validated that. A setup whose Tool Change Height sits below the
     // clearance plane would turn the lift into a descent and cross the part below
@@ -480,7 +480,8 @@ fn build_job_with_compute_and_progress(
         .fold(setup.heights.clearance, f64::max);
     // CAD bounds can include sub-micron padding. Always clamp to clearance,
     // but do not warn about numerical noise in otherwise equal safety planes.
-    if max_clearance - tool_change_height > 1e-6 {
+    let machine_managed = setup.tool_change_machine_managed;
+    if !machine_managed && max_clearance - tool_change_height > 1e-6 {
         let origin_z = setup.origin[2];
         diagnostics.push(Diagnostic::warning(format!(
             "tool-change height {:.6} mm is below the clearance plane \
@@ -490,7 +491,10 @@ fn build_job_with_compute_and_progress(
             max_clearance - origin_z
         )));
     }
-    let mut tool_change_height = tool_change_height.max(max_clearance).max(fixture_top);
+    let mut travel_height = max_clearance.max(fixture_top);
+    if !machine_managed {
+        travel_height = travel_height.max(tool_change_height);
+    }
 
     program.push(Step::Comment(setup.name.clone()));
 
@@ -556,6 +560,22 @@ fn build_job_with_compute_and_progress(
             .map(|settings| settings.resolve(doc, operation));
         if let Some(Ok(heights)) = configured {
             env.heights = heights.safety();
+        }
+        if configured.is_none()
+            && index.is_none()
+            && !operation_geometry.bindings.contains_key(&operation.id())
+            && matches!(operation, Operation::Pocket(pocket)
+                if pocket.wrap.is_none() && matches!(pocket.clear.plunge, cam_model::Plunge::Helix { .. }))
+        {
+            // Legacy drawing pockets inherit setup heights, which can put the cutting
+            // top below the raw blank. Keep the configured safety distances above
+            // the actual stock surface as well as starting the helix there.
+            let stock_top = doc.stock_bounds_for(setup).1[2];
+            let stock_rise = (stock_top - env.heights.top_of_stock).max(0.0);
+            env.heights.top_of_stock += stock_rise;
+            env.heights.retract += stock_rise;
+            env.heights.clearance += stock_rise;
+            travel_height = travel_height.max(env.heights.clearance);
         }
         env.heights.clearance = env.heights.clearance.max(fixture_top);
         env.heights.retract = env.heights.retract.max(fixture_top);
@@ -728,6 +748,7 @@ fn build_job_with_compute_and_progress(
         let seed = Planned {
             op_id: operation.id(),
             clearance: env.heights.clearance,
+            wrapped: operation.rotary_wrap().is_some(),
             tool: operation.tools()[0],
             rpm,
             cooling: operation.cooling(),
@@ -1013,7 +1034,7 @@ fn build_job_with_compute_and_progress(
                 pl.fragment = fragment;
                 pl.clearance =
                     wrap.center[2] + wrap.effective_radius() + pl.clearance - wrap.surface_z;
-                tool_change_height = tool_change_height.max(pl.clearance);
+                travel_height = travel_height.max(pl.clearance);
             }
             Err(reason) => {
                 pl.fragment = Program::new();
@@ -1044,10 +1065,7 @@ fn build_job_with_compute_and_progress(
         .collect();
     planned.sort_by_key(|pl| rank.get(&pl.datum).copied().unwrap_or(0));
 
-    // Emit each operation once, under the origin its `work_offset` names. Every new
-    // context — the first operation, a tool change, or a reorientation — opens by lifting
-    // to the tool-change height and descending to clearance (a reorientation adds the
-    // `M00` operator stop for re-fixturing); the emitter handles that.
+    // Emit each operation once, under the origin its `work_offset` names.
     let mut st = EmitState::new();
     // A cancelled planning run retains its completed prefix as a non-exportable
     // preview. Cancellation first arriving during assembly stops at a boundary.
@@ -1062,8 +1080,8 @@ fn build_job_with_compute_and_progress(
             pl,
             dir,
             &mut st,
-            tool_change_height,
-            pl.clearance,
+            travel_height,
+            machine_managed,
         );
     }
 
@@ -1074,7 +1092,7 @@ fn build_job_with_compute_and_progress(
     // both in one program until a multi-datum job with a tool change did.
     if st.spindle_started {
         let last_op = planned.last().map(|pl| pl.op_id).unwrap_or(0);
-        shut_down(&mut program, tool_change_height, last_op);
+        shut_down(&mut program, travel_height, last_op);
     }
 
     // Covers cancellation during assembly and deliberately empty documents too.
@@ -1595,6 +1613,7 @@ struct Planned {
     /// The emitting operation's id — for tagging the group's start-point rapid.
     op_id: u32,
     clearance: f64,
+    wrapped: bool,
     fragment: Program,
     indexed_fragments: Vec<IndexedFragment>,
     tool: u32,
@@ -1640,6 +1659,7 @@ struct EmitState {
     current_tool: Option<u32>,
     current_datum: u32,
     last_clearance: Option<f64>,
+    last_wrapped: bool,
 }
 
 impl EmitState {
@@ -1652,18 +1672,19 @@ impl EmitState {
             current_tool: None,
             current_datum: 1,
             last_clearance: None,
+            last_wrapped: false,
         }
     }
 }
 
-/// Emit one operation instance, opening every new context from the tool-change height.
+/// Emit one operation instance, opening each new context at the safe travel plane.
 ///
 /// The datum select precedes the tool change so a post can state `G15 H<n>` in the
 /// tool-section head; tool/spindle/coolant are re-commanded only on change. Then, for
 /// the first operation, a tool change, or a reorientation, the planner crosses to the
-/// operation's start at the tool-change height and descends to clearance before handing
-/// off — so the tool always reaches a known safe height before descending, whatever the
-/// machine's prior state. A reorientation additionally halts (`M00`) for the manual
+/// operation's start at the travel plane and descends to its clearance before handing
+/// off. When the controller positions the tool for M6, resume with a Z-only move
+/// to clearance before issuing any other axis commands. A reorientation halts (`M00`) for the manual
 /// re-fixture, and its cross is left visually broken in the backplot (the pen-lift at the
 /// `Datum`). Same-tool, same-datum consecutive operations get no transition — they hop at
 /// clearance via the operation's own approach.
@@ -1672,11 +1693,14 @@ fn emit_instance(
     pl: &Planned,
     dir: SpindleDir,
     st: &mut EmitState,
-    tool_change_height: f64,
-    clearance: f64,
+    travel_height: f64,
+    machine_managed: bool,
 ) {
+    let clearance = pl.clearance;
     let datum_changing = st.current_datum != pl.datum;
     let tool_changing = st.current_tool != Some(pl.tool);
+    let new_context = tool_changing || datum_changing;
+    let start = first_position(&pl.fragment);
 
     if datum_changing {
         // A new datum is a physical reorientation of the part. Before the operator
@@ -1686,19 +1710,19 @@ fn emit_instance(
         // re-fixture from). Force spindle and coolant to be re-commanded for the new
         // group by clearing their running state.
         if st.spindle_started {
-            shut_down(program, tool_change_height, pl.op_id);
+            shut_down(program, travel_height, pl.op_id);
             program.push(Step::Stop);
             st.current_rpm = None;
             st.spindle_started = false;
         }
         program.push(Step::Datum(pl.datum));
         st.current_datum = pl.datum;
-    } else if tool_changing && st.spindle_started {
+    } else if tool_changing && st.spindle_started && !machine_managed {
         // A same-datum tool change: lift clear to the tool-change height in place before
         // the `M6`, so the ATC swings with the tool out of the work. The first tool load
         // (spindle not yet started) has nothing to lift away from — the cross below still
         // takes it up to the tool-change height first.
-        lift_to_tool_change(program, tool_change_height, pl.op_id);
+        retract_for_travel(program, travel_height, pl.op_id);
     }
     if tool_changing {
         program.push(Step::ToolChange { tool: pl.tool });
@@ -1712,7 +1736,20 @@ fn emit_instance(
         st.current_rpm = Some(pl.rpm);
     }
     st.spindle_started = true;
-    // Index at tool-change clearance before crossing to the next operation.
+    if machine_managed && new_context {
+        if let Some(start) = start {
+            let previous = (!datum_changing).then(|| last_position(program)).flatten();
+            resume_at_clearance(program, pl, previous.unwrap_or(start), travel_height);
+        }
+    }
+    // Same-tool 3+1 rotations use the higher clearance of the two cuts.
+    // A tool change, re-fixture, or wrapped cut uses the job travel plane.
+    let adjacent_clearance = clearance.max(st.last_clearance.unwrap_or(clearance));
+    let index_height = if new_context || pl.wrapped || st.last_wrapped {
+        travel_height.max(clearance)
+    } else {
+        adjacent_clearance
+    };
     // All cutting blocks of an indexed fragment carry the same absolute angle.
     if let Some(Step::Rotary {
         angle,
@@ -1738,16 +1775,16 @@ fn emit_instance(
             })
             .unwrap_or(0.);
         if (*angle - previous_angle).abs() > 1e-9 {
-            lift_to_tool_change(program, tool_change_height.max(clearance), pl.op_id);
+            retract_for_travel(program, index_height, pl.op_id);
             if last_position(program).is_none() {
                 if let Some(start) = first_position(&pl.fragment) {
                     program.push(Step::Rapid {
-                        to: Point3::new(start.x, start.y, tool_change_height.max(clearance)),
+                        to: Point3::new(start.x, start.y, index_height),
                         tag: pl.tag(MoveKind::Traverse),
                     });
                 }
             }
-            if let Some(to) = last_position(program) {
+            if let Some(to) = rotary_start(program, pl) {
                 let length = (*angle - previous_angle).to_radians().abs() * (to.z - center.z).abs();
                 program.push(Step::Rotary {
                     to,
@@ -1777,8 +1814,8 @@ fn emit_instance(
         {
             let (angle, axis, center) = (*angle, *axis, *center);
             if angle.abs() > 1e-9 {
-                lift_to_tool_change(program, tool_change_height.max(clearance), pl.op_id);
-                if let Some(to) = last_position(program) {
+                retract_for_travel(program, index_height, pl.op_id);
+                if let Some(to) = rotary_start(program, pl) {
                     let length = angle.to_radians().abs() * (to.z - center.z).abs();
                     program.push(Step::Rotary {
                         to,
@@ -1799,16 +1836,16 @@ fn emit_instance(
         cam_model::Cooling::None => Coolant::Off,
         cam_model::Cooling::Mms => Coolant::Mist,
     };
-    // Open every new context from the tool-change height: cross to this operation's start
+    // Open every new context from the travel plane: cross to this operation's start
     // XY at that height, then descend to clearance and hand off (the operation owns
     // clearance and below). Tagged `Traverse` so the backplot draws it apart. For the
     // first op and same-datum tool changes it draws as one continuous up-over-down; for a
     // reorientation the pen-lift at the `Datum` breaks the cross, leaving it distinct.
     // Same-tool, same-datum consecutive operations skip this and hop at clearance.
-    if tool_changing || datum_changing {
-        if let Some(start) = first_position(&pl.fragment) {
+    if new_context {
+        if let Some(start) = start {
             program.push(Step::Rapid {
-                to: Point3::new(start.x, start.y, tool_change_height),
+                to: Point3::new(start.x, start.y, travel_height),
                 tag: pl.tag(MoveKind::Traverse),
             });
             program.push(Step::Rapid {
@@ -1816,17 +1853,12 @@ fn emit_instance(
                 tag: pl.tag(MoveKind::Traverse),
             });
         }
-    } else if let (Some(previous), Some(start)) =
-        (last_position(program), first_position(&pl.fragment))
-    {
+    } else if let (Some(previous), Some(start)) = (last_position(program), start) {
         // Operations may now have different safety planes. Lift vertically before
         // crossing XY, then descend at the destination; never traverse diagonally
         // upward from a lower operation's clearance into a taller workpiece.
         if (previous.z - clearance).abs() > 1e-9 {
-            let travel_z = previous
-                .z
-                .max(clearance)
-                .max(st.last_clearance.unwrap_or(previous.z));
+            let travel_z = previous.z.max(adjacent_clearance);
             let tag = pl.tag(MoveKind::Traverse);
             program.push(Step::Rapid {
                 to: Point3::new(previous.x, previous.y, travel_z),
@@ -1885,10 +1917,19 @@ fn emit_instance(
         }
         // Compound Carve operations switch cutters inside their strategy fragment.
         // Keep lubrication off while the tool is being changed.
-        if matches!(step, Step::ToolChange { .. }) && coolant != Coolant::Off {
-            program.push(Step::Coolant(Coolant::Off));
+        if matches!(step, Step::ToolChange { .. }) {
+            if coolant != Coolant::Off {
+                program.push(Step::Coolant(Coolant::Off));
+            }
             program.push(step.clone());
-            program.push(Step::Coolant(coolant));
+            if machine_managed {
+                if let Some(current) = last_position(program) {
+                    resume_at_clearance(program, pl, current, clearance);
+                }
+            }
+            if coolant != Coolant::Off {
+                program.push(Step::Coolant(coolant));
+            }
         } else {
             program.push(step.clone());
         }
@@ -1897,9 +1938,31 @@ fn emit_instance(
         program.push(Step::Coolant(Coolant::Off));
     }
     st.last_clearance = Some(clearance);
+    st.last_wrapped = pl.wrapped;
     if let Some(t) = pl.ends_with {
         st.current_tool = Some(t);
     }
+}
+
+fn resume_at_clearance(program: &mut Program, pl: &Planned, position: Point3, z: f64) {
+    program.push(Step::Rapid {
+        to: Point3::new(position.x, position.y, z),
+        tag: pl.tag(MoveKind::Resume),
+    });
+}
+
+fn rotary_start(program: &mut Program, pl: &Planned) -> Option<Point3> {
+    let position = last_position(program)?;
+    if matches!(program.steps().last(), Some(Step::Rapid { tag, .. }) if tag.kind == MoveKind::Resume)
+    {
+        // The controller may have moved XY during M6. Restate it at clearance
+        // before commanding the rotation so that the index happens in place.
+        program.push(Step::Rapid {
+            to: position,
+            tag: pl.tag(MoveKind::Traverse),
+        });
+    }
+    Some(position)
 }
 
 /// Bring the machine to a state a person can safely approach: spindle stopped,
@@ -1917,20 +1980,14 @@ fn emit_instance(
 fn shut_down(program: &mut Program, tool_change_height: f64, op_id: u32) {
     program.push(Step::SpindleOff);
     program.push(Step::Coolant(Coolant::Off));
-    lift_to_tool_change(program, tool_change_height, op_id);
+    retract_for_travel(program, tool_change_height, op_id);
 }
 
-/// Rapid straight up to the tool-change height, in place (X/Y unchanged), so a tool
-/// change or manual re-fixture happens with the tool clear of the work. Tagged
+/// Rapid straight up to the requested travel height, in place (X/Y unchanged). Tagged
 /// [`MoveKind::Traverse`] so the backplot renders it apart from an operation's own
 /// rapids. A no-op if nothing has moved yet — there is no prior position to lift from.
-///
-/// **Never descends.** The name is a promise: a "lift" that moved the tool down would
-/// be the exact opposite of what every caller wants it for. `build_job` already raises
-/// a below-clearance tool-change height, so this is the second line of defence rather
-/// than the first — but a lift that can go the wrong way is not worth leaving to one
-/// guard.
-fn lift_to_tool_change(program: &mut Program, z: f64, op_id: u32) {
+/// If the tool is already at or above the requested height, leave it in place.
+fn retract_for_travel(program: &mut Program, z: f64, op_id: u32) {
     if let Some(p) = last_position(program) {
         if p.z >= z {
             return;
@@ -2482,6 +2539,8 @@ mod tests {
             height_settings: Default::default(),
             stock_to_leave: Default::default(),
             tool_change_height: None,
+            tool_change_machine_managed: false,
+            tool_change_height_absolute: false,
         })
     }
 
@@ -2791,6 +2850,7 @@ mod tests {
         };
         let mut pocket = PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             id: 2,
@@ -2946,6 +3006,7 @@ mod tests {
         };
         let pocket = Operation::Pocket(cam_model::PocketOp {
             maximum_stepover: None,
+            minimum_helix_diameter: None,
             parameter_expressions: Default::default(),
             wrap: None,
             additional_regions: Vec::new(),
@@ -4086,6 +4147,7 @@ mod tests {
             let planned = Planned {
                 op_id: 1,
                 clearance: 5.,
+                wrapped: false,
                 fragment,
                 indexed_fragments: Vec::new(),
                 tool: 1,
@@ -4103,7 +4165,7 @@ mod tests {
                 SpindleDir::Cw,
                 &mut EmitState::new(),
                 50.,
-                5.,
+                false,
             );
             let steps = program.steps();
             let change = steps

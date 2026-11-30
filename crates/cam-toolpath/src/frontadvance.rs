@@ -1001,9 +1001,9 @@ pub(crate) fn front_advance_path(
 /// This is the entry [`crate::clearing::clear`] dispatches: it returns the tool-centre
 /// path only if that path holds engagement at the geometric-floor bound
 /// ([`CERT_ENGAGEMENT_SLACK`]·`e`), covers the reachable target, and never gouges —
-/// otherwise `None`, meaning *fall back to concentric*. The bare [`front_advance_path`] is
-/// left uncertified for the module's measurement tests, which need the raw path to
-/// instrument.
+/// otherwise `None`, meaning *fall back to concentric*. If the initial approximation
+/// fails, try a finer frontier before falling back. Both candidates must pass the same
+/// checks.
 ///
 /// **The gate is the exact oracle, never the raster.** With its old formula the raster read
 /// 0.80 against a true 6.00 on square 24, which is precisely why the previous,
@@ -1021,21 +1021,12 @@ pub(crate) fn front_advance_certified(
     start: Option<[f64; 2]>,
     simplification_tolerance: f64,
 ) -> Option<Vec<(Point, bool)>> {
-    if !simplification_tolerance.is_finite() || simplification_tolerance < 0.0 {
+    if !simplification_tolerance.is_finite()
+        || simplification_tolerance < 0.0
+        || !(e > 0.0 && e < 2.0 * r)
+    {
         return None;
     }
-    let mut path = front_advance_tuned(
-        region,
-        r,
-        finish,
-        e,
-        start,
-        Tuning {
-            simplification_tolerance,
-            ..Tuning::new(r, e)
-        },
-    )?;
-    compact_repositions(&mut path);
     // The material to remove (skin left on the walls) — the same region the generator
     // clears, recomputed here so the certifier scores against the true target. `largest`
     // keeps the holes: an island is a hole of this polygon, and the oracle reads it as
@@ -1049,14 +1040,33 @@ pub(crate) fn front_advance_certified(
     // construction (charged here, deliberately — see [`STANDOFF_RADII`]), plus a small
     // area-proportional term for tessellation slivers.
     let cover_tol = 0.02 * total_area(&reach) + 1.0;
-    let trimmed = trim_cleared_travel(&path, r, &to_clear);
-    for candidate in trimmed.into_iter().chain(std::iter::once(path)) {
-        let verdict = crate::clearsim::certify_moves(&candidate, r, &to_clear);
-        if verdict.max_engagement <= engagement_bound(e, r)
-            && verdict.uncut_area <= cover_tol
-            && verdict.gouge_area <= cover_tol
-        {
-            return Some(candidate);
+    let finer_tolerance =
+        (simplification_tolerance > 0.0).then_some(simplification_tolerance / 2.0);
+    for simplification_tolerance in std::iter::once(simplification_tolerance).chain(finer_tolerance)
+    {
+        let Some(mut path) = front_advance_tuned(
+            region,
+            r,
+            finish,
+            e,
+            start,
+            Tuning {
+                simplification_tolerance,
+                ..Tuning::new(r, e)
+            },
+        ) else {
+            continue;
+        };
+        compact_repositions(&mut path);
+        let trimmed = trim_cleared_travel(&path, r, &to_clear);
+        for candidate in trimmed.into_iter().chain(std::iter::once(path)) {
+            let verdict = crate::clearsim::certify_moves(&candidate, r, &to_clear);
+            if verdict.max_engagement <= engagement_bound(e, r)
+                && verdict.uncut_area <= cover_tol
+                && verdict.gouge_area <= cover_tol
+            {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -2585,6 +2595,26 @@ mod tests {
             Point::new(0.0, s),
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn round_pocket_refines_a_rejected_frontier_before_falling_back() {
+        let region = Polygon::new(ring_at(-30.0, 10.0, 15.0, 87)).unwrap();
+        let (radius, engagement) = (3.0, 2.4);
+        let coarse = front_advance_path(&region, radius, 0.0, engagement, None).unwrap();
+        assert!(
+            crate::clearsim::certify_moves(&coarse, radius, &region).max_engagement
+                > engagement_bound(engagement, radius),
+            "this fixture must exercise the refinement"
+        );
+
+        let path = front_advance_certified(&region, radius, 0.0, engagement, None, SIMPLIFY_EPS)
+            .expect("refinement should keep this pocket on the adaptive path");
+        assert!(path[1..].iter().all(|(_, cutting)| *cutting));
+        let verdict = crate::clearsim::certify_moves(&path, radius, &region);
+        assert!(verdict.max_engagement <= engagement_bound(engagement, radius));
+        assert_eq!(verdict.gouge_area, 0.0);
+        assert!(verdict.uncut_area < 1.0, "{verdict:?}");
     }
 
     fn circle(rad: f64, n: usize) -> Polygon {

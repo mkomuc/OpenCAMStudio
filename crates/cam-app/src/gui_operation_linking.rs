@@ -35,9 +35,18 @@ impl Section {
             | Field::ClearLeadOutSize
             | Field::ClearLeadOverlap
             | Field::BoreLeadRadius => Self::Leads,
-            Field::PlungeA | Field::PlungeB | Field::ClearPlungeA | Field::ClearPlungeB => {
-                Self::Ramping
-            }
+            Field::PlungeA
+            | Field::PlungeB
+            | Field::ClearPlungeA
+            | Field::ClearPlungeB
+            | Field::HelixDiameter
+            | Field::RampingAngle
+            | Field::RampTaperAngle
+            | Field::ClearRampingAngle
+            | Field::ClearRampTaperAngle
+            | Field::RampClearance
+            | Field::ClearRampClearance
+            | Field::MinimumHelixDiameter => Self::Ramping,
             Field::StartX | Field::StartY => Self::Positions,
             _ => Self::Moves,
         }

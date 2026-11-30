@@ -159,34 +159,61 @@ impl App {
                     list = list.push(text(reason).size(11).color(palette::ERROR));
                 }
                 list = list.push(inspector_section("Tool change"));
-                list = list.push(
-                    checkbox(draft.tool_change_height.is_none())
-                        .label("Use machine maximum Z")
+                list = list.push(help_wrap(
+                    checkbox(draft.tool_change_machine_managed)
+                        .label("Machine tool-change routine")
                         .text_size(12)
-                        .on_toggle(Message::SetupToolChangeAutomatic),
-                );
-                let height = draft
-                    .resolved_tool_change_height(self.controller.machine().envelope.max.z)
-                    - draft.origin[2];
-                if draft.tool_change_height.is_some() {
-                    let value = self.setup_value(41, fmt_num(height));
-                    list = list.push(inspector_value(
-                        "Tool-change height",
-                        &value,
-                        "mm",
-                        Message::SetupToolChangeHeightChanged,
+                        .on_toggle(Message::SetupToolChangeMachineManaged),
+                    "Leave tool-change positioning to the controller's M6 routine. The routine must finish where a Z-only move to operation clearance is safe.",
+                    self.tooltips,
+                ));
+                if !draft.tool_change_machine_managed {
+                    list = list.push(help_wrap(
+                        checkbox(draft.tool_change_height.is_none())
+                            .label("Use machine maximum Z")
+                            .text_size(12)
+                            .on_toggle(Message::SetupToolChangeAutomatic),
+                        "Use the machine's configured maximum Z relative to the base workpiece origin. Verify the maximum for this setup. Z travel alone does not determine this height.",
+                        self.tooltips,
                     ));
-                } else {
-                    list = list.push(
-                        text(format!("Tool-change height: {} mm", fmt_num(height)))
+                    let height =
+                        draft.resolved_tool_change_height(self.controller.machine().envelope.max.z);
+                    if draft.tool_change_height.is_some() {
+                        let value = self.setup_value(
+                            41,
+                            fmt_num(height - draft.tool_change_height_input_offset()),
+                        );
+                        list = list.push(help_wrap(
+                            inspector_value(
+                                "Tool-change height",
+                                &value,
+                                "mm",
+                                Message::SetupToolChangeHeightChanged,
+                            ),
+                            Field::ToolChangeHeight.help(),
+                            self.tooltips,
+                        ));
+                        list = list.push(help_wrap(
+                            checkbox(draft.tool_change_height_absolute)
+                                .label("Absolute coordinates")
+                                .text_size(12)
+                                .on_toggle(Message::SetupToolChangeAbsolute),
+                            "Enter Z in setup coordinates. With this unchecked, enter Z relative to the base workpiece origin.",
+                            self.tooltips,
+                        ));
+                    } else {
+                        list = list.push(help_wrap(
+                            text(format!(
+                                "Tool-change height: {} mm",
+                                fmt_num(height - draft.origin[2])
+                            ))
                             .size(12)
                             .color(INSPECTOR_TEXT),
-                    );
-                    list = list.push(text("Uses the machine's configured maximum Z relative to the base WCS; verify it for this setup. Z travel alone does not determine this height.").size(11).color(INSPECTOR_MUTED));
+                            Field::ToolChangeHeight.help(),
+                            self.tooltips,
+                        ));
+                    }
                 }
-                list = list.push(text(
-                    "Z relative to the base WCS origin. Used before tool changes and re-fixturing; must be at or above all operation clearance planes."
-                ).size(11).color(INSPECTOR_MUTED));
             }
             SetupEditorTab::Stock => {
                 list = list.push(inspector_section("Material"));

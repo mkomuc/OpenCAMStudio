@@ -266,7 +266,7 @@ pub(crate) fn emit(
             Step::Dwell { seconds } => {
                 w.line(format!("G4 {}{}", dialect.dwell_word, compact(*seconds, 3)))
             }
-            Step::Rapid { to, .. } => w.rapid(*to)?,
+            Step::Rapid { to, tag } => w.rapid_step(*to, tag.kind)?,
             Step::Linear { to, feed, .. } => w.feed_move(*to, *feed)?,
             Step::Arc {
                 end,

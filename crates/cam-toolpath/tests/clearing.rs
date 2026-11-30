@@ -94,6 +94,8 @@ fn setup(operations: Vec<Operation>, tools: Vec<Tool>) -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 
@@ -197,6 +199,7 @@ fn assert_no_rapid_onto_uncut_stock(program: &Program, floor: f64) {
 fn pocket_doc() -> Document {
     let op = PocketOp {
         maximum_stepover: None,
+        minimum_helix_diameter: None,
         parameter_expressions: Default::default(),
         wrap: None,
         additional_regions: Vec::new(),
@@ -558,14 +561,7 @@ fn lifted_pocket_links_preserve_floor_coverage_and_simulate_clean() {
     for (engagement, plunge, leads) in [
         (0., Plunge::Straight, false),
         (0., Plunge::Ramp { angle_deg: 5. }, true),
-        (
-            0.,
-            Plunge::Helix {
-                radius: 1.,
-                pitch: 0.5,
-            },
-            true,
-        ),
+        (0., Plunge::helix_from_pitch(1., 0.5, Some(0.0)), true),
         (2., Plunge::Straight, false),
     ] {
         let mut baseline = None;
@@ -584,9 +580,9 @@ fn lifted_pocket_links_preserve_floor_coverage_and_simulate_clean() {
             let (program, nc) = post(&doc, "lifted-pocket");
             assert!(!nc.is_empty());
             assert_no_rapid_onto_uncut_stock(&program, TOP);
-            if lift > 0. && engagement == 0. {
+            if lift > 0. && engagement == 0. && !matches!(plunge, Plunge::Helix { .. }) {
                 // Both depth levels have local horizontal links at their own
-                // Z + lift. Even an excessive lift stops at clearance.
+                // Z + lift. Helical pockets feed short ring links at depth.
                 for z in [-2., -3.] {
                     let raised = (z + lift).min(CLEARANCE);
                     assert!(program.steps().windows(2).any(|pair| matches!(pair,
@@ -737,15 +733,7 @@ fn adaptive_reference_pocket_uses_lifted_rapid_links_and_clears_each_depth() {
     // No external projects, CAD kernel, GUI, or skipped fixture checks.
     for (engagement, stepdown, plunge, allowance) in [
         (1.5, 2., Plunge::Straight, 0.),
-        (
-            2.4,
-            6.,
-            Plunge::Helix {
-                radius: 2.,
-                pitch: 1.,
-            },
-            0.,
-        ),
+        (2.4, 6., Plunge::helix_from_pitch(2., 1., Some(0.0)), 0.),
         (2.4, 6., Plunge::Straight, 0.4),
     ] {
         let mut doc = pocket_doc();

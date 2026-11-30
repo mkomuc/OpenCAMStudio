@@ -88,10 +88,7 @@ fn illustration(help: &str) -> Option<&'static [u8]> {
     } else if [help::PLUNGE, Field::PlungeA.help(), Field::PlungeB.help()].contains(&help)
         || [
             Plunge::Ramp { angle_deg: 5.0 },
-            Plunge::Helix {
-                radius: 1.0,
-                pitch: 1.0,
-            },
+            Plunge::helix_from_pitch(1.0, 1.0, Some(0.0)),
             Plunge::ZigZag {
                 length: 1.0,
                 angle_deg: 5.0,
@@ -196,10 +193,7 @@ mod tests {
         let plunge_image = illustration(help::PLUNGE).unwrap();
         for plunge in [
             Plunge::Ramp { angle_deg: 5.0 },
-            Plunge::Helix {
-                radius: 1.0,
-                pitch: 1.0,
-            },
+            Plunge::helix_from_pitch(1.0, 1.0, Some(0.0)),
             Plunge::ZigZag {
                 length: 1.0,
                 angle_deg: 5.0,

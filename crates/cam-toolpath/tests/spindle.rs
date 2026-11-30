@@ -88,6 +88,8 @@ fn doc(ops: Vec<Operation>) -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 
@@ -144,10 +146,7 @@ fn ramp_spindle_restoration_keeps_the_next_operations_modal_speed_correct() {
     let Operation::Profile(p) = &mut first else {
         unreachable!()
     };
-    p.plunge = Plunge::Helix {
-        radius: 1.,
-        pitch: 1.,
-    };
+    p.plunge = Plunge::helix_from_pitch(1., 1., Some(0.0));
     p.passes.ramp_rpm = 2000.;
     let d = doc(vec![
         first,

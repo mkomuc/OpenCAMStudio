@@ -280,6 +280,121 @@ fn a_same_datum_tool_change_is_a_full_planner_owned_transition() {
 }
 
 #[test]
+fn machine_managed_changes_resume_with_z_before_xy_in_every_post() {
+    let mut d = doc(vec![
+        profile(0, rect(10.0, 10.0, 70.0, 50.0), Side::Outside, 1, 1),
+        profile(1, rect(35.0, 25.0, 45.0, 35.0), Side::Inside, 2, 1),
+    ]);
+    let setup = &mut d.setups[0];
+    setup.tool_change_machine_managed = true;
+    setup.operation_heights.insert(
+        1,
+        Heights {
+            clearance: 15.0,
+            ..setup.heights
+        },
+    );
+
+    for kind in PostKind::ALL {
+        let output = nc(&d, kind);
+        assert!(!output.contains("Z50.000"), "{kind:?}:\n{output}");
+        let lines: Vec<_> = output.lines().collect();
+        let change = lines
+            .iter()
+            .position(|line| line.starts_with("T2 M6"))
+            .expect("second tool change");
+        assert!(
+            !lines[change - 1].contains("Z15.000"),
+            "{kind:?}: clearance for the next operation should follow M6"
+        );
+        let first_move = lines[change + 1..]
+            .iter()
+            .position(|line| line.starts_with("G0") || line.starts_with('X'))
+            .map(|offset| change + 1 + offset)
+            .expect("motion after M6");
+        assert_eq!(lines[first_move], "G0 Z15.000", "{kind:?}");
+        assert!(
+            lines[first_move + 1].contains('X') && lines[first_move + 1].contains('Y'),
+            "{kind:?}: the next move must re-state XY after M6"
+        );
+    }
+}
+
+#[test]
+fn same_tool_indexing_uses_the_adjacent_clearance_planes() {
+    use cam_model::{
+        AutomaticRotaryIndex, CuttingHeights, ExtractionRecipe, GeometryBinding, ResolutionStatus,
+        ResolvedIndexedCut, ResolvedOperationHeights, RotaryIndex,
+    };
+
+    let chain = rect(10., 10., 30., 30.);
+    let indexed = profile(0, chain.clone(), Side::Outside, 1, 1);
+    let planar = profile(1, chain, Side::Outside, 1, 1);
+    let mut d = doc(vec![indexed.clone(), planar]);
+    d.rotary_indexes.insert(
+        0,
+        RotaryIndex {
+            auto: Some(AutomaticRotaryIndex::default()),
+            ..Default::default()
+        },
+    );
+    // Automatic indexing expands these into consecutive cuts of a single operation.
+    let cuts = [(0., 12.), (90., 8.), (180., 16.)]
+        .into_iter()
+        .map(|(angle, clearance)| ResolvedIndexedCut {
+            operation: indexed.clone(),
+            angle,
+            heights: ResolvedOperationHeights {
+                stock_top: 0.,
+                clearance,
+                retract: 2.,
+                feed: None,
+                top: 0.,
+                bottom: -4.,
+            },
+            stock_xy: ([0., 0.], [40., 40.]),
+            binding: GeometryBinding {
+                selected: Vec::new(),
+                recipe: ExtractionRecipe::ProfileContours,
+                heights: CuttingHeights {
+                    top: 0.,
+                    bottom: -4.,
+                },
+                overrides: Default::default(),
+                status: ResolutionStatus::Resolved,
+                resolved_fingerprint: None,
+            },
+            selection_label: format!("{angle} degrees"),
+        })
+        .collect();
+    d.resolved_indexed_cuts.insert(0, cuts);
+
+    let mut angle = 0.;
+    let indexes: Vec<_> = steps(&d)
+        .into_iter()
+        .filter_map(|step| match step {
+            Step::Rotary {
+                angle: next, to, ..
+            } if next != angle => {
+                angle = next;
+                Some((next, to.z))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(indexes, [(90., 12.), (180., 16.), (0., 16.)]);
+
+    let output = nc(&d, PostKind::LinuxCnc);
+    for (angle, z) in indexes {
+        assert!(output.contains(&format!("Z{z:.3} A{angle:.6}")), "{output}");
+    }
+    assert!(
+        output.contains("Z50.000"),
+        "tool-change height is still used"
+    );
+}
+
+#[test]
 fn same_tool_consecutive_ops_get_no_transition() {
     use cam_cldata::MoveKind;
     // One tool, one datum. The first op opens from tool-change height (its own cross +
@@ -444,6 +559,8 @@ fn doc(ops: Vec<Operation>) -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }
 

@@ -203,7 +203,7 @@ impl Markers {
                     if let Some(dir) = along(motion.start, motion.end) {
                         let own_origin = previous.is_some_and(|p| {
                             (p.op_id, p.pattern_id, p.instance_index) == owner
-                                && p.kind != MoveKind::Traverse
+                                && !matches!(p.kind, MoveKind::Traverse | MoveKind::Resume)
                         });
                         if own_origin {
                             if let Some(approach) = self
@@ -248,7 +248,7 @@ impl Markers {
                 self.departure = None;
                 self.exit = None;
             }
-            MoveKind::Traverse => {
+            MoveKind::Traverse | MoveKind::Resume => {
                 self.finish_entry();
                 self.approach = None;
                 self.exit = None;

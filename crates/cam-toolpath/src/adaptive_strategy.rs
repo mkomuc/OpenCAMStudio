@@ -530,35 +530,42 @@ impl AdaptiveStrategy {
                 Lead::None
             }
         };
-        let job = crate::clearing::ClearJob {
-            lift_height: op.params.lift_height,
-            keep_tool_down: false,
-            id: op.id,
-            simplification_tolerance: op.params.simplification_tolerance(),
-            radius,
-            finish: 0.0,
-            first: radius,
-            spacing,
-            clearing: Clearing {
-                engagement: op.params.optimal_load,
-                climb: op.params.climb,
-            },
-            spindle: env.spindle,
-            plunge: Plunge::Helix {
-                radius: (radius * 0.5).max(0.1),
-                pitch: fine_pitch,
-            },
-            feed: op.params.feed,
-            plunge_feed: op.params.plunge_feed,
-            entry_feeds: op.entry_feeds,
-            lead_overlap: 0.0,
-            lead_in: arc(op.params.lead_in_radius),
-            lead_out: arc(op.params.lead_out_radius),
-            start: op.params.start,
-            end: op.params.end,
-            guard: &guard,
-            helix: None,
-        };
+        let job =
+            crate::clearing::ClearJob {
+                lift_height: op.params.lift_height,
+                keep_tool_down: false,
+                id: op.id,
+                simplification_tolerance: op.params.simplification_tolerance(),
+                radius,
+                finish: 0.0,
+                first: radius,
+                spacing,
+                clearing: Clearing {
+                    engagement: op.params.optimal_load,
+                    climb: op.params.climb,
+                },
+                spindle: env.spindle,
+                plunge: Plunge::helix_from_pitch(
+                    (radius * 0.5).max(0.1),
+                    fine_pitch,
+                    Some(op.params.ramp_clearance.unwrap_or_else(|| {
+                        Plunge::default_ramp_clearance(op.params.stepdown, 0.0)
+                    })),
+                ),
+                feed: op.params.feed,
+                plunge_feed: op.params.plunge_feed,
+                entry_feeds: op.entry_feeds,
+                lead_overlap: 0.0,
+                lead_in: arc(op.params.lead_in_radius),
+                lead_out: arc(op.params.lead_out_radius),
+                start: op.params.start,
+                end: op.params.end,
+                guard: &guard,
+                helix: None,
+            };
+        job.plunge
+            .validate_ramp_clearance()
+            .map_err(RingsError::Limit)?;
         crate::clearing::clear_validated(
             program,
             region,

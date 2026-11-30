@@ -224,7 +224,7 @@ impl AppController {
                 .iter()
                 .any(|tool| matches!(tool.kind, ToolKind::ThreadMill { .. }))
         });
-        let bytes = serde_json::to_vec(&(
+        let mut bytes = serde_json::to_vec(&(
             (
                 &inputs.document.setups,
                 inputs.document.active_setup_id,
@@ -250,6 +250,21 @@ impl AppController {
             self.post_kind,
         ))
         .expect("job inputs serialize");
+        for operation in inputs
+            .document
+            .setups
+            .iter()
+            .flat_map(|setup| &setup.operations)
+        {
+            if let Some(revision) = cam_toolpath::adaptive_clearing_revision(operation) {
+                bytes.extend_from_slice(&revision.to_le_bytes());
+            }
+            if matches!(operation, Operation::Pocket(_)) {
+                if let Some(revision) = cam_toolpath::helix_entry_revision(operation) {
+                    bytes.extend_from_slice(&revision.to_le_bytes());
+                }
+            }
+        }
         cam_model::GeometryAsset::fingerprint_source(&bytes)
     }
 
@@ -564,6 +579,7 @@ impl AppController {
                 setup.origin,
                 setup.origin_index,
                 setup.tool_change_height,
+                setup.tool_change_machine_managed,
                 self.defaults,
                 models,
                 &document.geometry.drawing_regions,
@@ -635,6 +651,12 @@ impl AppController {
                     bytes.extend_from_slice(&cam_geometry3d::POCKET_FLOOR_REVISION.to_le_bytes());
                 }
                 if let Some(revision) = cam_toolpath::concentric_clearing_revision(op) {
+                    bytes.extend_from_slice(&revision.to_le_bytes());
+                }
+                if let Some(revision) = cam_toolpath::adaptive_clearing_revision(op) {
+                    bytes.extend_from_slice(&revision.to_le_bytes());
+                }
+                if let Some(revision) = cam_toolpath::helix_entry_revision(op) {
                     bytes.extend_from_slice(&revision.to_le_bytes());
                 }
                 let revision = cam_toolpath::cutter_verification_revision(op);

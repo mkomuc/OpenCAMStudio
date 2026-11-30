@@ -190,7 +190,7 @@ pub(crate) fn emit(
                 // machine's dwell-unit parameter (same argument as §4 formatting).
                 w.line(format!("G4 F{}", compact(*seconds, 3)));
             }
-            Step::Rapid { to, .. } => w.rapid(*to)?,
+            Step::Rapid { to, tag } => w.rapid_step(*to, tag.kind)?,
             Step::Linear { to, feed, .. } => w.feed_move(*to, *feed)?,
             Step::Arc {
                 end,

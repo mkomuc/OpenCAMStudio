@@ -285,6 +285,12 @@ pub(crate) fn avoid_profile_fixtures(
             end,
         };
         source = Some(end);
+        if tag.kind == MoveKind::Resume {
+            // Keep the first controller move Z-only. Verification still checks it.
+            out.push(step.clone());
+            actual = Some(end);
+            continue;
+        }
         let Some(&plunge_feed) = profiles.get(&tag.op_id) else {
             out.push(step.clone());
             actual = Some(end);

@@ -118,6 +118,8 @@ fn import_and_plan() -> (String, Vec<cam_toolpath::Diagnostic>, usize, usize) {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     });
 
     let cam_toolpath::JobResult {

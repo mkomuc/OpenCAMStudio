@@ -256,6 +256,7 @@ fn profile_with(lead: Lead, stepdown: f64, depth: f64) -> Operation {
 fn pocket() -> Operation {
     Operation::Pocket(PocketOp {
         maximum_stepover: None,
+        minimum_helix_diameter: None,
         parameter_expressions: Default::default(),
         wrap: None,
         additional_regions: Vec::new(),
@@ -376,5 +377,7 @@ fn doc(ops: Vec<Operation>) -> Document {
         height_settings: Default::default(),
         stock_to_leave: Default::default(),
         tool_change_height: None,
+        tool_change_machine_managed: false,
+        tool_change_height_absolute: false,
     })
 }

@@ -1,7 +1,7 @@
 //! Helical entry for 2D pockets, using the entire allowed cutter-centre region.
 
 use cam_cldata::{MoveKind, Point3, Program, Step, Tag};
-use cam_geo::{offset, JoinStyle, Point, Polygon, GRID_MM};
+use cam_geo::{fit_arcs, offset, JoinStyle, PathSeg, Point, Polygon, GRID_MM};
 use cam_model::{Heights, Plunge, MAX_PROFILE_MOVES};
 
 use crate::profile::{loop_perimeter, rotate_to_start, unit, walk_loop};
@@ -30,17 +30,18 @@ impl PocketHelixFit {
             "in the pocket area needed for this entry"
         };
         // Round down the maximum so the displayed setting can actually fit.
+        let diameter = self.radius * 2.0;
         let requested = if decimals.is_some() {
-            format_number(self.radius)
+            format_number(diameter)
         } else {
-            self.radius.to_string()
+            diameter.to_string()
         };
         let decimals = decimals.unwrap_or(3).min(MAX_RADIUS_DECIMALS);
         let divisor = 10u64.pow(u32::from(MAX_RADIUS_DECIMALS - decimals));
-        let maximum =
-            (self.maximum_radius_units / divisor) as f64 / 10u64.pow(u32::from(decimals)) as f64;
+        let maximum = (self.maximum_radius_units.saturating_mul(2) / divisor) as f64
+            / 10u64.pow(u32::from(decimals)) as f64;
         format!(
-            "Helix with radius {requested} mm does not fit {location} (X {}, Y {}). The maximum fitting helix radius is {} mm.",
+            "Helix with diameter {requested} mm does not fit {location} (X {}, Y {}). The maximum fitting helix diameter is {} mm.",
             format_number(self.target.x),
             format_number(self.target.y),
             format_number(maximum),
@@ -58,29 +59,48 @@ pub(crate) struct PocketHelix<'a> {
     guard: &'a [Polygon],
     centres: Vec<Vec<Polygon>>,
     radius: f64,
-    pitch: f64,
+    minimum_radius: Option<f64>,
+    preferred_centre: Option<Point>,
+    plunge: Plunge,
+    ramp_clearance: f64,
 }
 
 pub(crate) struct Placement {
+    radius: f64,
     start: Point,
     normal: (f64, f64),
     transfer: Vec<Point>,
 }
 
 impl<'a> PocketHelix<'a> {
-    pub(crate) fn new(guard: &'a [Polygon], plunge: Plunge) -> Result<Option<Self>, RingsError> {
-        let Plunge::Helix { radius, pitch } = plunge else {
+    pub(crate) fn new(
+        guard: &'a [Polygon],
+        plunge: Plunge,
+        minimum_diameter: Option<f64>,
+    ) -> Result<Option<Self>, RingsError> {
+        let Plunge::Helix {
+            radius,
+            ramp_clearance,
+            ..
+        } = plunge
+        else {
             return Ok(None);
         };
-        if !radius.is_finite() || radius <= 0.0 || !pitch.is_finite() || pitch <= 0.0 {
+        plunge.validate_helix().map_err(RingsError::Limit)?;
+        if minimum_diameter.is_some_and(|diameter| {
+            !diameter.is_finite() || diameter < 0.0 || diameter / 2.0 > radius
+        }) {
             return Err(RingsError::Limit(
-                "Helix radius and pitch must be finite and positive".into(),
+                "Minimum helix diameter must be finite, nonnegative and at most the preferred helix diameter".into(),
             ));
         }
-        Self::with_radius(guard, radius, pitch).map(Some)
+        let mut helix = Self::with_radius(guard, radius, plunge)?;
+        helix.minimum_radius = minimum_diameter.map(|diameter| diameter / 2.0);
+        helix.ramp_clearance = ramp_clearance.unwrap_or(0.0);
+        Ok(Some(helix))
     }
 
-    fn with_radius(guard: &'a [Polygon], radius: f64, pitch: f64) -> Result<Self, RingsError> {
+    fn with_radius(guard: &'a [Polygon], radius: f64, plunge: Plunge) -> Result<Self, RingsError> {
         // Keep a thin centre region when the requested circle is tangent to
         // opposite walls. Every candidate is checked against the original guard.
         let inset = (radius - GRID_MM).max(0.0);
@@ -93,8 +113,34 @@ impl<'a> PocketHelix<'a> {
             guard,
             centres,
             radius,
-            pitch,
+            minimum_radius: None,
+            preferred_centre: None,
+            plunge,
+            ramp_clearance: 0.0,
         })
+    }
+
+    /// Recognize a full circle on the pocket boundary before the cutter offset.
+    pub(crate) fn centre_on_round_pocket(mut self, pocket: &Polygon) -> Self {
+        if pocket.holes().is_empty() {
+            let mut outline = pocket.outer().points().to_vec();
+            outline.push(outline[0]);
+            if let [PathSeg::Arc {
+                center: a,
+                ccw: first,
+                ..
+            }, PathSeg::Arc {
+                center: b,
+                ccw: second,
+                ..
+            }] = fit_arcs(&outline, crate::emit::ARCFIT_TOL).as_slice()
+            {
+                if first == second && a.distance(*b) <= GRID_MM {
+                    self.preferred_centre = Some(*a);
+                }
+            }
+        }
+        self
     }
 
     pub(crate) fn place(
@@ -106,11 +152,26 @@ impl<'a> PocketHelix<'a> {
         if let Some(placement) = self.try_place(target, normal, fixed) {
             return Ok(placement);
         }
+        let maximum_radius_units = self.maximum_fitting_radius_units(target, normal, fixed);
+        if let Some(minimum) = self.minimum_radius {
+            // For a zero minimum, keep the fallback at least one geometry-grid unit wide
+            // in radius. If the search rounded below the minimum, check the minimum
+            // itself against the actual guard before reporting a fit failure.
+            let floor = if minimum == 0.0 { GRID_MM } else { minimum };
+            let radius = (maximum_radius_units as f64 / RADIUS_UNITS_PER_MM as f64).max(floor);
+            if radius < self.radius {
+                let mut fallback = Self::with_radius(self.guard, radius, self.plunge)?;
+                fallback.preferred_centre = self.preferred_centre;
+                if let Some(placement) = fallback.try_place(target, normal, fixed) {
+                    return Ok(placement);
+                }
+            }
+        }
         Err(RingsError::PocketHelixFit(PocketHelixFit {
             radius: self.radius,
             target,
             fixed,
-            maximum_radius_units: self.maximum_fitting_radius_units(target, normal, fixed),
+            maximum_radius_units,
         }))
     }
 
@@ -123,7 +184,7 @@ impl<'a> PocketHelix<'a> {
         while lower < upper {
             let middle = lower + (upper - lower).div_ceil(2);
             let radius = middle as f64 / scale;
-            if Self::with_radius(self.guard, radius, self.pitch)
+            if Self::with_radius(self.guard, radius, self.plunge)
                 .is_ok_and(|helix| helix.try_place(target, normal, fixed).is_some())
             {
                 lower = middle;
@@ -145,8 +206,16 @@ impl<'a> PocketHelix<'a> {
             if !region.contains(target) {
                 continue;
             }
+            if let Some(placement) = self
+                .preferred_centre
+                .filter(|&centre| !fixed && fits(region, centre))
+                .and_then(|centre| place_around(region, centre, target, radius))
+            {
+                return Some(placement);
+            }
             if normal.0.hypot(normal.1) > 0.0 && fits(region, original) {
                 return Some(Placement {
+                    radius,
                     start: target,
                     normal,
                     transfer: Vec::new(),
@@ -154,6 +223,7 @@ impl<'a> PocketHelix<'a> {
             }
             if let Some(normal) = fixed_normal(region, target, radius, |p| fits(region, p)) {
                 return Some(Placement {
+                    radius,
                     start: target,
                     normal,
                     transfer: Vec::new(),
@@ -201,23 +271,10 @@ impl<'a> PocketHelix<'a> {
                     Some(inside)
                 })
                 .min_by(|a, b| a.distance_sq(target).total_cmp(&b.distance_sq(target)));
-            if let Some(centre) = centre {
-                let Some(route) = route_inside(region, centre, target) else {
-                    continue;
-                };
-                let first = route[0];
-                let (dx, dy) = unit(first.x - centre.x, first.y - centre.y);
-                let (dx, dy) = if (dx, dy) == (0.0, 0.0) {
-                    (1.0, 0.0)
-                } else {
-                    (dx, dy)
-                };
-                let start = Point::new(centre.x + dx * radius, centre.y + dy * radius);
-                return Some(Placement {
-                    start,
-                    normal: (-dx, -dy),
-                    transfer: route,
-                });
+            if let Some(placement) =
+                centre.and_then(|centre| place_around(region, centre, target, radius))
+            {
+                return Some(placement);
             }
         }
         None
@@ -237,6 +294,7 @@ impl<'a> PocketHelix<'a> {
         local_from: Option<Point>,
     ) -> Result<(), RingsError> {
         let Placement {
+            radius,
             start,
             normal,
             transfer,
@@ -245,20 +303,11 @@ impl<'a> PocketHelix<'a> {
         let top = if local_from.is_some() {
             from_z
         } else {
-            from_z.min(heights.top_of_stock)
+            (from_z.min(heights.top_of_stock) + self.ramp_clearance).min(heights.clearance)
         };
         if top <= z {
             return Err(RingsError::Limit(
                 "Helix must descend to the pocket floor".into(),
-            ));
-        }
-        let arcs = 2.0 * ((top - z) / self.pitch).ceil().max(1.0);
-        if arcs
-            > MAX_PROFILE_MOVES.saturating_sub(program.len().saturating_add(transfer.len() + 3))
-                as f64
-        {
-            return Err(RingsError::Limit(
-                "Helix motion budget exceeded; increase helix pitch".into(),
             ));
         }
         let link = Tag::new(id, MoveKind::Link);
@@ -280,22 +329,34 @@ impl<'a> PocketHelix<'a> {
             });
             crate::emit::descend_to(program, *start, top, heights, cutting_feed, id);
         }
-        crate::profile::emit_plunge(
+        let mut plunge = self.plunge;
+        if let Plunge::Helix { radius: actual, .. } = &mut plunge {
+            *actual = *radius;
+        }
+        // With a transfer, the first leg and the helix seam lie on the same
+        // radius. Start the transfer at the floor seam of a tapered helix.
+        let exit = if transfer.is_empty() {
+            crate::helix::Exit::EntryPoint
+        } else {
+            crate::helix::Exit::FloorSeam
+        };
+        let mut previous = crate::helix::emit(
             program,
             *start,
-            (0.0, 0.0),
             *normal,
             top,
             z,
-            Plunge::Helix {
-                radius: self.radius,
-                pitch: self.pitch,
-            },
-            ramp_feed,
+            plunge,
             ramp_feed,
             Tag::new(id, MoveKind::Plunge),
-        );
-        let mut previous = *start;
+            exit,
+        )
+        .map_err(RingsError::Limit)?;
+        if transfer.len() > MAX_PROFILE_MOVES.saturating_sub(program.len()) {
+            return Err(RingsError::Limit(
+                "Helix transfer exceeds the motion budget".into(),
+            ));
+        }
         for &point in transfer {
             if previous.distance_sq(point) > 1e-18 {
                 program.push(Step::Linear {
@@ -308,6 +369,23 @@ impl<'a> PocketHelix<'a> {
         }
         Ok(())
     }
+}
+
+fn place_around(region: &Polygon, centre: Point, target: Point, radius: f64) -> Option<Placement> {
+    let transfer = route_inside(region, centre, target)?;
+    let first = transfer[0];
+    let (dx, dy) = unit(first.x - centre.x, first.y - centre.y);
+    let (dx, dy) = if (dx, dy) == (0.0, 0.0) {
+        (1.0, 0.0)
+    } else {
+        (dx, dy)
+    };
+    Some(Placement {
+        radius,
+        start: Point::new(centre.x + dx * radius, centre.y + dy * radius),
+        normal: (-dx, -dy),
+        transfer,
+    })
 }
 
 fn midpoint(a: Point, b: Point) -> Point {
@@ -458,6 +536,81 @@ mod tests {
     }
 
     #[test]
+    fn automatic_helix_centres_on_a_round_pocket_with_an_offset_cutting_start() {
+        let centre = Point::new(-30.0, 10.0);
+        let pocket = Polygon::new(Contour::new(
+            cam_geo::Arc::circle(centre, 15.0).flatten(crate::emit::ARCFIT_TOL),
+        ))
+        .unwrap();
+        let guard = offset(std::slice::from_ref(&pocket), -3.0, JoinStyle::Round).unwrap();
+        let helix = PocketHelix::new(&guard, Plunge::default_helix(), None)
+            .unwrap()
+            .unwrap()
+            .centre_on_round_pocket(&pocket);
+        for target in [centre, Point::new(-36.0, 10.0)] {
+            let automatic = helix.place(target, (0.0, 1.0), false).unwrap();
+            let axis = Point::new(
+                automatic.start.x + automatic.normal.0 * automatic.radius,
+                automatic.start.y + automatic.normal.1 * automatic.radius,
+            );
+            assert!(axis.distance(centre) < 1e-8);
+            assert_eq!(automatic.transfer.last(), Some(&target));
+        }
+        let chosen = Point::new(-36.0, 10.0);
+        let fixed = helix.place(chosen, (0.0, 1.0), true).unwrap();
+        assert_eq!(fixed.start, chosen);
+    }
+
+    #[test]
+    fn tapered_helix_transfers_inward_from_its_floor_seam() {
+        let guard = [Polygon::new(contour(&[
+            (-10.0, -10.0),
+            (10.0, -10.0),
+            (10.0, 10.0),
+            (-10.0, 10.0),
+        ]))
+        .unwrap()];
+        let centre = Point::new(0.0, 0.0);
+        let helix = PocketHelix::new(
+            &guard,
+            Plunge::Helix {
+                radius: 2.85,
+                ramp_angle_deg: 6.0,
+                taper_angle_deg: 12.0,
+                ramp_clearance: Some(2.5),
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let placement = place_around(&guard[0], centre, centre, 2.85).unwrap();
+        let mut program = Program::new();
+        helix
+            .emit(
+                &mut program,
+                &placement,
+                0.0,
+                -6.0,
+                &Heights::new(15.0, 5.0, 0.0),
+                300.0,
+                100.0,
+                2,
+                None,
+            )
+            .unwrap();
+        program.validate().unwrap();
+        let floor_lines: Vec<_> = program
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                Step::Linear { to, tag, .. } if tag.kind == MoveKind::Cutting => Some(*to),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(floor_lines, [Point3::new(centre.x, centre.y, -6.0)]);
+    }
+
+    #[test]
     fn pocket_helix_moves_an_automatic_entry_out_of_a_narrow_extension() {
         let region = Polygon::new(contour(&[
             (0.0, 0.0),
@@ -471,15 +624,9 @@ mod tests {
         ]))
         .unwrap();
         let guard = [region];
-        let helix = PocketHelix::new(
-            &guard,
-            Plunge::Helix {
-                radius: 4.0,
-                pitch: 2.0,
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let helix = PocketHelix::new(&guard, Plunge::helix_from_pitch(4.0, 2.0, Some(0.0)), None)
+            .unwrap()
+            .unwrap();
         let target = Point::new(37.0, 10.0);
         let automatic = helix.place(target, (-1.0, 0.0), false).unwrap();
         assert!(automatic.start.x < 21.0);
@@ -489,22 +636,16 @@ mod tests {
         };
         let message = fit.to_string();
         assert!(message.contains("at the selected pocket entry"));
-        assert!(message.contains("The maximum fitting helix radius is 1.000 mm."));
+        assert!(message.contains("The maximum fitting helix diameter is 2.000 mm."));
     }
 
     #[test]
     fn pocket_helix_preserves_explicit_start_when_rotating_the_orbit_makes_it_fit() {
         let guard =
             [Polygon::new(contour(&[(0.0, 0.0), (5.0, 0.0), (5.0, 30.0), (0.0, 30.0)])).unwrap()];
-        let helix = PocketHelix::new(
-            &guard,
-            Plunge::Helix {
-                radius: 2.5,
-                pitch: 1.0,
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let helix = PocketHelix::new(&guard, Plunge::helix_from_pitch(2.5, 1.0, Some(0.0)), None)
+            .unwrap()
+            .unwrap();
         let target = Point::new(2.0, 12.0);
         let placement = helix.place(target, (1.0, 0.0), true).unwrap();
         assert_eq!(placement.start, target);
@@ -513,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn pocket_helix_reports_a_radius_that_fits_at_display_precision() {
+    fn pocket_helix_reports_a_diameter_that_fits_at_display_precision() {
         let guard = [Polygon::new(contour(&[
             (0.0, 0.0),
             (5.0012, 0.0),
@@ -522,30 +663,34 @@ mod tests {
         ]))
         .unwrap()];
         let target = Point::new(0.0, 12.34567);
-        let helix = PocketHelix::with_radius(&guard, 3.0046, 1.0).unwrap();
+        let helix =
+            PocketHelix::with_radius(&guard, 3.0046, Plunge::helix_from_pitch(3.0046, 1.0, None))
+                .unwrap();
         let Err(RingsError::PocketHelixFit(fit)) = helix.place(target, (1.0, 0.0), false) else {
             panic!("expected an error for the oversized helix");
         };
         let diagnostic = crate::Diagnostic::pocket_helix_fit(42, fit);
         let diagnostic: crate::Diagnostic =
             serde_json::from_str(&serde_json::to_string(&diagnostic).unwrap()).unwrap();
-        // The geometric limit is 2.5006 mm, so ordinary rounding would suggest
+        // The geometric limit is 5.0012 mm, so ordinary rounding would suggest
         // an unusable setting at three decimal places.
         assert!(diagnostic
             .message
-            .contains("The maximum fitting helix radius is 2.500 mm."));
+            .contains("The maximum fitting helix diameter is 5.001 mm."));
         let coarse = diagnostic.display_message(0, |value| format!("{value:.0}"));
-        assert!(coarse.contains("radius is 2 mm."), "{coarse}");
+        assert!(coarse.contains("diameter is 5 mm."), "{coarse}");
         let preferred = diagnostic.display_message(2, |value| format!("{value:.2}"));
         assert!(preferred.contains("operation 42:"));
-        assert!(preferred.contains("radius 3.00 mm"));
+        assert!(preferred.contains("diameter 6.01 mm"));
         assert!(preferred.contains("(X 0.00, Y 12.35)"));
-        assert!(preferred.contains("radius is 2.50 mm."));
+        assert!(preferred.contains("diameter is 5.00 mm."));
         let fine = diagnostic.display_message(4, |value| format!("{value:.4}"));
-        assert!(fine.contains("radius 3.0046 mm"));
+        assert!(fine.contains("diameter 6.0092 mm"));
         assert!(fine.contains("(X 0.0000, Y 12.3457)"));
-        assert!(fine.contains("radius is 2.5006 mm."), "{fine}");
-        let fitting = PocketHelix::with_radius(&guard, 2.5, 1.0).unwrap();
+        assert!(fine.contains("diameter is 5.0012 mm."), "{fine}");
+        let fitting =
+            PocketHelix::with_radius(&guard, 2.5, Plunge::helix_from_pitch(2.5, 1.0, None))
+                .unwrap();
         assert!(fitting.place(target, (1.0, 0.0), false).is_ok());
     }
 
@@ -580,7 +725,17 @@ mod tests {
     #[test]
     fn pocket_helix_rejects_invalid_parameters() {
         for (radius, pitch) in [(0.0, 1.0), (2.0, 0.0), (2.0, f64::NAN)] {
-            assert!(PocketHelix::new(&[], Plunge::Helix { radius, pitch }).is_err());
+            assert!(PocketHelix::new(
+                &[],
+                Plunge::Helix {
+                    radius,
+                    ramp_angle_deg: pitch,
+                    taper_angle_deg: 0.0,
+                    ramp_clearance: None
+                },
+                None
+            )
+            .is_err());
         }
     }
 }

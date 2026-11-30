@@ -861,10 +861,7 @@ fn rough_final_selects_bottom_increments_independently_for_intermediate_radial_c
 #[test]
 fn ramp_rpm_is_restored_before_cutting_and_invalid_restoration_is_rejected() {
     let mut op = profile();
-    op.plunge = Plunge::Helix {
-        radius: 1.,
-        pitch: 1.,
-    };
+    op.plunge = Plunge::helix_from_pitch(1., 1., Some(0.0));
     op.passes.ramp_rpm = 500.;
     let r = run(op.clone());
     assert!(!r.has_errors(), "{:?}", r.diagnostics);

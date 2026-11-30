@@ -398,8 +398,7 @@ impl ProfileOp {
                     && angle_deg.is_finite()
                     && angle_deg > 0.
                     && angle_deg < 90. => {}
-            Plunge::Helix { radius, pitch }
-                if radius.is_finite() && pitch.is_finite() && radius > 0. && pitch > 0. => {}
+            Plunge::Helix { .. } => self.plunge.validate_helix()?,
             _ => {
                 return Err(
                     "Enter a finite positive descent size and an angle between 0 and 90 degrees"
@@ -464,13 +463,21 @@ impl ProfileOp {
         let span = top - bottom;
         let drop = self.stepdown.min(span);
         let entry_steps = match self.plunge {
-            Plunge::Helix { pitch, .. } => drop / pitch * 2.,
+            Plunge::Helix {
+                radius,
+                ramp_angle_deg,
+                ramp_clearance,
+                ..
+            } => {
+                (drop + ramp_clearance.unwrap_or(0.0))
+                    / (std::f64::consts::PI * radius * ramp_angle_deg.to_radians().tan())
+            }
             Plunge::ZigZag { length, angle_deg } => drop / (length * angle_deg.to_radians().tan()),
             _ => 0.,
         };
         if !entry_steps.is_finite() || entry_steps > MAX_PROFILE_LEVELS as f64 {
             return Err(
-                "Descent requires too many entry moves; increase pitch/length or reduce stepdown"
+                "Descent requires too many entry moves; increase the ramping angle or zig-zag length or reduce stepdown"
                     .into(),
             );
         }

@@ -5,7 +5,7 @@
 //! checked as moves are written. Post-specific bits (preamble, drilling cycles,
 //! dwell dialect) live in each post; this is the common machinery.
 
-use cam_cldata::{ArcDir, Point3};
+use cam_cldata::{ArcDir, MoveKind, Point3};
 use cam_model::Machine;
 
 use crate::words::num;
@@ -168,6 +168,18 @@ impl<'a> Writer<'a> {
     /// Rapid traverse (`G0`).
     pub(crate) fn rapid(&mut self, to: Point3) -> Result<(), PostError> {
         self.motion(0, to, None, None)
+    }
+
+    pub(crate) fn rapid_step(&mut self, to: Point3, kind: MoveKind) -> Result<(), PostError> {
+        if kind == MoveKind::Resume {
+            self.restore_feed_mode();
+            self.line(format!("G0 Z{}", num(to.z, self.precision)));
+            self.reset_position();
+            self.mode = Some(0);
+            Ok(())
+        } else {
+            self.rapid(to)
+        }
     }
 
     pub(crate) fn restore_feed_mode(&mut self) {

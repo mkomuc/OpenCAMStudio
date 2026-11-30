@@ -373,10 +373,8 @@ mod tests {
         else {
             unreachable!();
         };
-        pocket.clear.plunge = cam_model::Plunge::Helix {
-            radius: 3.4567,
-            pitch: 3.0,
-        };
+        pocket.parameter_expressions.clear();
+        pocket.clear.plunge = cam_model::Plunge::helix_from_pitch(3.4567, 3.0, Some(0.0));
         let id = pocket.id;
         app.controller.edit_setup(|setup| {
             setup.tools = vec![cam_model::Tool {
@@ -391,11 +389,11 @@ mod tests {
         app.controller.run(&cam_toolpath::CancelToken::new());
         app.record_status_messages();
 
-        for (decimals, requested, maximum) in [(2, "3.46", "2.00"), (4, "3.4567", "2.0000")] {
+        for (decimals, requested, maximum) in [(2, "6.91", "4.00"), (4, "6.9134", "4.0000")] {
             app.settings.number_decimals = decimals;
             app.sync_output();
-            let requested = format!("Helix with radius {requested} mm");
-            let maximum = format!("The maximum fitting helix radius is {maximum} mm.");
+            let requested = format!("Helix with diameter {requested} mm");
+            let maximum = format!("The maximum fitting helix diameter is {maximum} mm.");
             let output = app.output_content.text();
             assert!(
                 output.contains(&requested) && output.contains(&maximum),

@@ -154,6 +154,30 @@ impl Strategy for ProfileStrategy {
 }
 impl ProfileStrategy {
     fn compute_resolved(&self, env: &JobEnv, cancel: &CancelToken) -> StrategyResult {
+        let plunge = self.op.plunge.with_default_ramp_clearance(
+            self.op.stepdown,
+            env.heights.top_of_stock + self.op.depth,
+        );
+        if let Err(message) = plunge
+            .validate_ramp_clearance()
+            .and_then(|_| plunge.validate_helix())
+        {
+            return StrategyResult {
+                diagnostics: vec![Diagnostic::error(message)],
+                ..Default::default()
+            };
+        }
+        if matches!(
+            self.op.plunge,
+            Plunge::Helix {
+                ramp_clearance: None,
+                ..
+            }
+        ) {
+            let mut op = self.op.clone();
+            op.plunge = plunge;
+            return Self::new(op).compute_resolved(env, cancel);
+        }
         // Preserve a closed profile's stored overlap when its selection changes
         // to open paths, but never apply it to those paths. Mixed selections
         // remain subject to validation because closed paths could use overlap.
@@ -909,10 +933,11 @@ fn open_profile(
             to: Point3::new(entry.x, entry.y, env.heights.clearance),
             tag: Tag::new(op.id, MoveKind::Link),
         });
+        let entry_z = crate::emit::helix_start(op.plunge, previous, &env.heights);
         crate::emit::descend_to(
             &mut program,
             entry,
-            previous.max(z),
+            entry_z.max(z),
             &env.heights,
             op.feed,
             op.id,
@@ -928,18 +953,20 @@ fn open_profile(
                 Tag::new(op.id, MoveKind::Plunge),
             );
         } else {
-            emit_plunge(
+            if let Err(message) = emit_plunge(
                 &mut program,
                 entry,
                 tin,
                 normal(tin),
-                previous,
+                entry_z,
                 z,
                 op.plunge,
                 op.plunge_feed,
                 op.entry_feeds.ramp(op.feed),
                 Tag::new(op.id, MoveKind::Plunge),
-            );
+            ) {
+                return fail(&message);
+            }
         }
         crate::leads::emit_lead(
             &mut program,
@@ -1350,10 +1377,13 @@ fn emit_loop_rich(
         //
         // A ramp stops at the top of material and feeds from there; every other plunge
         // style still comes down to `prev_z` and descends from it, unchanged.
+        let entry_plunge = plunge_guard.as_ref().map_or(Plunge::Straight, |guard| {
+            crate::leads::guard_plunge(guard, entry, out, op.plunge)
+        });
         let arrive_at = match &ramp {
             // The top of the ramp, which for a lead-in sits *above* the material.
             Some((_, _, top)) => top.max(z),
-            None => prev_z,
+            None => crate::emit::helix_start(entry_plunge, prev_z, h),
         };
         if i == 0 || repositions {
             prog.push(Step::Rapid {
@@ -1361,6 +1391,11 @@ fn emit_loop_rich(
                 tag: link,
             });
             crate::emit::descend_to(prog, entry, arrive_at, h, op.feed, op.id);
+        } else if arrive_at > prev_z {
+            prog.push(Step::Rapid {
+                to: Point3::new(entry.x, entry.y, arrive_at),
+                tag: link,
+            });
         }
 
         if let Some((path, _, top)) = &ramp {
@@ -1384,20 +1419,21 @@ fn emit_loop_rich(
                 plunge_tag,
             );
         } else {
-            emit_plunge(
+            if let Err(message) = emit_plunge(
                 prog,
                 entry,
                 tan_in,
                 out,
-                prev_z,
+                arrive_at,
                 z,
-                plunge_guard.as_ref().map_or(Plunge::Straight, |guard| {
-                    crate::leads::guard_plunge(guard, entry, out, op.plunge)
-                }),
+                entry_plunge,
                 op.plunge_feed,
                 op.entry_feeds.ramp(op.feed),
                 plunge_tag,
-            );
+            ) {
+                diagnostics.push(Diagnostic::error(message).for_op(op.id));
+                return;
+            }
 
             if let Some((c, _)) = comp {
                 prog.push(Step::CutterComp(c));
@@ -1923,7 +1959,7 @@ pub(crate) fn outward_normal_at(t: (f64, f64), ccw: bool) -> (f64, f64) {
 }
 
 /// Emit the plunge from `p@from_z` down to `p@to_z` (ending at `p` in XY), per the
-/// strategy. Bad parameters fall back to a straight plunge (never panic).
+/// strategy. A helix that cannot reach depth returns a diagnostic.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_plunge(
     prog: &mut Program,
@@ -1936,7 +1972,7 @@ pub(crate) fn emit_plunge(
     plunge_feed: f64,
     cut_feed: f64,
     tag: Tag,
-) {
+) -> Result<(), String> {
     let dz = from_z - to_z;
     let straight = |prog: &mut Program| {
         prog.push(Step::Linear {
@@ -1946,34 +1982,23 @@ pub(crate) fn emit_plunge(
         });
     };
     if dz <= 0.0 {
-        return straight(prog);
+        straight(prog);
+        return Ok(());
     }
     match plunge {
         Plunge::Straight => straight(prog),
-        Plunge::Helix { radius, pitch } if radius > 0.0 && pitch > 0.0 => {
-            let turns = (dz / pitch).ceil().max(1.0) as usize;
-            let centre = Point::new(p.x + out.0 * radius, p.y + out.1 * radius);
-            let opp = Point::new(2.0 * centre.x - p.x, 2.0 * centre.y - p.y);
-            let dz_half = dz / (turns as f64 * 2.0);
-            let mut z = from_z;
-            for _ in 0..turns {
-                z -= dz_half;
-                prog.push(Step::Arc {
-                    end: Point3::new(opp.x, opp.y, z),
-                    center: Point3::new(centre.x, centre.y, z),
-                    dir: ArcDir::Ccw,
-                    feed: cut_feed,
-                    tag,
-                });
-                z -= dz_half;
-                prog.push(Step::Arc {
-                    end: Point3::new(p.x, p.y, z),
-                    center: Point3::new(centre.x, centre.y, z),
-                    dir: ArcDir::Ccw,
-                    feed: cut_feed,
-                    tag,
-                });
-            }
+        Plunge::Helix { .. } => {
+            crate::helix::emit(
+                prog,
+                p,
+                out,
+                from_z,
+                to_z,
+                plunge,
+                cut_feed,
+                tag,
+                crate::helix::Exit::EntryPoint,
+            )?;
         }
         // `Plunge::Ramp` is deliberately absent: it is not a point entry. It travels
         // along the contour and therefore *starts* somewhere else, which is a fact the
@@ -1989,6 +2014,7 @@ pub(crate) fn emit_plunge(
         // Bad parameters: safe fallback.
         _ => straight(prog),
     }
+    Ok(())
 }
 
 /// Oscillate along `[p, p + tan·L]` descending from `from_z` to `to_z`, ending back
@@ -2589,17 +2615,14 @@ mod tests {
         let tag = Tag::new(0, MoveKind::Plunge);
         for plunge in [
             Plunge::Straight,
-            Plunge::Helix {
-                radius: 2.0,
-                pitch: 1.0,
-            },
+            Plunge::helix_from_pitch(2.0, 1.0, Some(0.0)),
             Plunge::ZigZag {
                 length: 3.0,
                 angle_deg: 15.0,
             },
         ] {
             let mut prog = Program::new();
-            emit_plunge(&mut prog, p, tan, out, 0.0, -5.0, plunge, 100.0, 300.0, tag);
+            emit_plunge(&mut prog, p, tan, out, 0.0, -5.0, plunge, 100.0, 300.0, tag).unwrap();
             let zs: Vec<f64> = prog.steps.iter().map(step_end_z).collect();
             assert!(!zs.is_empty(), "{plunge:?} emitted nothing");
             for w in zs.windows(2) {
@@ -2740,27 +2763,23 @@ mod tests {
     }
 
     #[test]
-    fn bad_plunge_params_fall_back_to_a_straight_plunge() {
+    fn invalid_helix_does_not_emit_a_straight_plunge() {
         let tag = Tag::new(0, MoveKind::Plunge);
         let mut prog = Program::new();
-        // Zero radius helix / 90° ramp are invalid → one straight linear plunge.
-        emit_plunge(
+        let result = emit_plunge(
             &mut prog,
             Point::new(0.0, 0.0),
             (1.0, 0.0),
             (0.0, 1.0),
             0.0,
             -3.0,
-            Plunge::Helix {
-                radius: 0.0,
-                pitch: 1.0,
-            },
+            Plunge::helix_from_pitch(0.0, 1.0, Some(0.0)),
             100.0,
             300.0,
             tag,
         );
-        assert_eq!(prog.steps.len(), 1);
-        assert!((step_end_z(&prog.steps[0]) + 3.0).abs() < 1e-9);
+        assert!(result.is_err());
+        assert!(prog.steps.is_empty());
     }
 
     #[test]

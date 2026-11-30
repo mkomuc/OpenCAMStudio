@@ -41,6 +41,14 @@ pub(super) fn parameter(field: Field) -> Option<OperationParameter> {
         Field::Scallop => Some(OperationParameter::Scallop),
         Field::PlungeA => Some(OperationParameter::PlungeA),
         Field::PlungeB => Some(OperationParameter::PlungeB),
+        Field::HelixDiameter => Some(OperationParameter::HelixDiameter),
+        Field::MinimumHelixDiameter => Some(OperationParameter::MinimumHelixDiameter),
+        Field::RampingAngle => Some(OperationParameter::RampingAngle),
+        Field::RampTaperAngle => Some(OperationParameter::RampTaperAngle),
+        Field::ClearRampingAngle => Some(OperationParameter::ClearRampingAngle),
+        Field::ClearRampTaperAngle => Some(OperationParameter::ClearRampTaperAngle),
+        Field::RampClearance => Some(OperationParameter::RampClearance),
+        Field::ClearRampClearance => Some(OperationParameter::ClearRampClearance),
         Field::ClearStepdown => Some(OperationParameter::ClearStepdown),
         Field::ClearOverlap => Some(OperationParameter::ClearOverlap),
         Field::ClearOffset => Some(OperationParameter::ClearOffset),
@@ -381,6 +389,9 @@ impl App {
     fn parameter_buffers(&self) -> BTreeMap<OperationParameter, String> {
         self.fields
             .iter()
+            .filter(|(field, source)| {
+                self.implicit_field_source(**field).as_deref() != Some(source.as_str())
+            })
             .filter_map(|(field, source)| parameter(*field).map(|p| (p, source.clone())))
             .collect()
     }
@@ -388,6 +399,9 @@ impl App {
         let mut overrides = BTreeMap::new();
         for (field, source) in &self.fields {
             if let Some(parameter) = parameter(*field) {
+                if self.implicit_field_source(*field).as_deref() == Some(source.as_str()) {
+                    continue;
+                }
                 validate_source(source)?;
                 overrides.insert(parameter, source.clone());
             }
@@ -541,7 +555,41 @@ impl App {
         let tool = self.parameter_tool(op)?;
         Some(fmt_num(pocket.concentric_stepover(tool.diameter)))
     }
+    fn legacy_pocket_helix_source(&self, field: Field) -> Option<&'static str> {
+        if !matches!(field, Field::HelixDiameter | Field::MinimumHelixDiameter) {
+            return None;
+        }
+        let op @ Operation::Pocket(pocket) = self.parameter_operation()? else {
+            return None;
+        };
+        let parameter = parameter(field)?;
+        parameter.value(op)?;
+        if parameter.expression(op).is_some() {
+            return None;
+        }
+        match field {
+            Field::HelixDiameter if OperationParameter::PlungeA.expression(op).is_some() => {
+                Some("=plungeA * 2")
+            }
+            Field::MinimumHelixDiameter if pocket.minimum_helix_diameter.is_none() => {
+                Some("=helixDiameter")
+            }
+            _ => None,
+        }
+    }
+    fn implicit_field_source(&self, field: Field) -> Option<String> {
+        if matches!(field, Field::RampClearance | Field::ClearRampClearance) {
+            let source =
+                parameter(field)?.implicit_ramp_clearance_source(self.parameter_operation()?)?;
+            return Some(format!("={source}"));
+        }
+        self.legacy_pocket_helix_source(field).map(str::to_owned)
+    }
+
     pub(super) fn saved_field_source(&self, field: Field) -> Option<String> {
+        if let Some(source) = self.implicit_field_source(field) {
+            return Some(source);
+        }
         if field == Field::ShankDiameter
             && self
                 .inspected_tool()
@@ -780,6 +828,45 @@ mod tests {
     fn enter(app: &mut App, field: Field, source: &str) {
         let _ = app.update(Message::FieldChanged(field, source.into()));
     }
+    #[test]
+    fn pocket_helix_fields_preserve_a_saved_radius_formula() {
+        let (mut app, _) = editor();
+        app.controller.new_operation(OpKind::Pocket);
+        let id = app.controller.selected_operation().unwrap().id();
+        app.controller.edit_setup(|setup| {
+            let operation = setup
+                .operations
+                .iter_mut()
+                .find(|op| op.id() == id)
+                .unwrap();
+            operation.parameter_expressions_mut().clear();
+            OperationParameter::PlungeA.set_source(operation, "=tool_diameter / 3");
+        });
+        app.begin_operation_draft(id);
+        let preferred = Field::HelixDiameter;
+        let minimum = Field::MinimumHelixDiameter;
+        assert_eq!(app.parsed_field_value(preferred), Ok(4.0));
+        assert_eq!(app.parsed_field_value(minimum), Ok(4.0));
+        let mut candidate = app.operation_draft.clone().unwrap();
+        app.apply_parameter_sources(&mut candidate).unwrap();
+        assert_eq!(
+            OperationParameter::PlungeA.expression(&candidate),
+            Some("tool_diameter / 3")
+        );
+        assert!(
+            matches!(candidate, Operation::Pocket(pocket) if pocket.minimum_helix_diameter.is_none())
+        );
+
+        enter(&mut app, minimum, "5");
+        assert!(app.parsed_field_value(minimum).is_err());
+        enter(&mut app, minimum, "=helixDiameter / 2");
+        let mut candidate = app.operation_draft.clone().unwrap();
+        app.apply_parameter_sources(&mut candidate).unwrap();
+        assert!(
+            matches!(candidate, Operation::Pocket(pocket) if pocket.minimum_helix_diameter == Some(2.0))
+        );
+    }
+
     fn formulas(app: &mut App) {
         enter(
             app,
