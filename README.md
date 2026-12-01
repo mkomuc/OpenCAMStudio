@@ -45,7 +45,8 @@ A CAM application for CNC toolpath generation, built in Rust.
   Pocket, 3D Adaptive Clearing and 3D Parallel; axial allowance for Face. Disabled settings
   preserve existing toolpaths.
 - **Fourth-axis machining** — wrap Profile, Pocket and 2D adaptive toolpaths
-  around a cylinder, or use indexed 3+1 machining with ordinary operations.
+  around a cylinder, use indexed 3+1 machining with ordinary operations, or
+  rough and finish 3D surfaces on round stock with Rotary Roughing and Rotary Parallel.
   Wrap supports CAD cylinder/boundary selection, continuous A/B motion and
   inverse-time LinuxCNC/Fanuc/Haas output. Rotary and mixed jobs support stock
   removal, collision checks and playback; see the [workflow and limits](docs/rotary-wrap.md).

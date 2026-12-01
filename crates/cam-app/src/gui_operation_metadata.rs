@@ -386,6 +386,30 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
                 .map(Field::Wrap),
         );
     }
+    if op.rotary_surface().is_some() {
+        fields.retain(|field| {
+            matches!(
+                field,
+                Field::SpindleRpm
+                    | Field::Feed
+                    | Field::PlungeFeed
+                    | Field::AdaptiveTolerance
+                    | Field::AdaptiveOptimalLoad
+                    | Field::Stepdown
+                    | Field::ParallelStepover
+            )
+        });
+        if matches!(op, Operation::Parallel(p) if p.params.rotary.is_some_and(|r| r.style == cam_model::RotaryFinishStyle::Line))
+        {
+            fields.retain(|field| *field != Field::ParallelStepover);
+        }
+        fields.extend(
+            rotary_view::SurfaceNumber::ALL
+                .into_iter()
+                .filter(|number| number.value(op).is_some())
+                .map(Field::RotarySurface),
+        );
+    }
     if matches!(op, Operation::Profile(p) if p.passes.contour_roughing.enabled)
         || matches!(op, Operation::Chamfer(c) if c.contour_roughing.enabled)
     {

@@ -290,6 +290,7 @@ fn step(from: u32, doc: &mut Value) -> Result<(), MigrationError> {
             migrate_helix_expressions(doc);
             Ok(())
         }
+        56 => Ok(()), // Existing 3D operations keep their fixed-axis modes.
         46 => Ok(()), // Optional expression maps; old operations retain their literal values.
         39 => Ok(()), // Optional cylindrical fourth-axis wrap settings.
         36 => Ok(()), // Fixture bodies default to empty; clearances default to 5 mm.

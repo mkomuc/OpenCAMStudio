@@ -66,6 +66,12 @@ impl OperationTab {
 pub(super) fn field_tab(field: Field) -> OperationTab {
     match field {
         Field::Wrap(_) => OperationTab::MultiAxis,
+        Field::RotarySurface(number) => match number {
+            rotary_view::SurfaceNumber::Offset
+            | rotary_view::SurfaceNumber::Front
+            | rotary_view::SurfaceNumber::Back => OperationTab::MultiAxis,
+            _ => OperationTab::Passes,
+        },
         Field::SpindleRpm
         | Field::CuttingSpeed
         | Field::FeedPerTooth
@@ -199,6 +205,9 @@ pub(super) fn set_operation_start_coordinate(op: &mut Operation, axis: usize, va
 /// the job resolver; an inspector never relaxes those gates.
 pub(super) fn operation_field_invalid(op: &Operation, field: Field, value: f64) -> bool {
     if let Field::Wrap(number) = field {
+        return number.invalid(value);
+    }
+    if let Field::RotarySurface(number) = field {
         return number.invalid(value);
     }
     if !value.is_finite() {
@@ -557,18 +566,20 @@ impl App {
                 }
             }
             if let Operation::Adaptive(adaptive) = op {
-                list = list
-                    .section("Geometry")
-                    .push(text("Tool containment").size(12));
-                list = list.push(CONTAINMENT.picker(
-                    adaptive.params.containment,
-                    &[
-                        cam_model::AdaptiveContainment::Inside,
-                        cam_model::AdaptiveContainment::Center,
-                        cam_model::AdaptiveContainment::Outside,
-                    ],
-                    Length::Fill,
-                ));
+                if adaptive.params.rotary.is_none() {
+                    list = list
+                        .section("Geometry")
+                        .push(text("Tool containment").size(12));
+                    list = list.push(CONTAINMENT.picker(
+                        adaptive.params.containment,
+                        &[
+                            cam_model::AdaptiveContainment::Inside,
+                            cam_model::AdaptiveContainment::Center,
+                            cam_model::AdaptiveContainment::Outside,
+                        ],
+                        Length::Fill,
+                    ));
+                }
             }
         }
         if tab == OperationTab::Geometry
@@ -651,10 +662,23 @@ impl App {
             ));
         }
         if tab == OperationTab::Heights {
-            list = list.push(self.reference_height_controls(id));
+            if op.rotary_surface().is_some() {
+                list = list.push(text("Clearance is measured above the rotating stock and fixtures. Set front and back limits in Multi-axis.").size(12));
+            } else {
+                list = list.push(self.reference_height_controls(id));
+            }
         }
         if tab == OperationTab::Linking {
-            list = list.push(self.operation_linking_controls(op, linked.is_some()));
+            if op.rotary_surface().is_some() {
+                list = list.push(
+                    text(
+                        "Separate passes retract to rotary clearance and enter at the plunge feed.",
+                    )
+                    .size(12),
+                );
+            } else {
+                list = list.push(self.operation_linking_controls(op, linked.is_some()));
+            }
         }
         if let (OperationTab::Passes, Operation::Drill(drill)) = (tab, op) {
             list = list.push(self.drill_cycle_controls(drill));
@@ -1241,6 +1265,31 @@ impl App {
                     }
                 }
             }
+            Operation::Parallel(p) if tab == OperationTab::Passes && p.params.rotary.is_some() => {
+                use cam_model::RotaryFinishStyle::{Circular, Line, Spiral};
+                let rotary = p.params.rotary.unwrap();
+                list = list.section("Passes").push(operation_picker(
+                    "Rotary pass style",
+                    "Line indexes between axial passes. Circular cuts separate cross-sections. Spiral continuously advances along the rotary axis.",
+                    self.tooltips, rotary.style, &[Line, Circular, Spiral], ROTARY_FINISH_STYLE,
+                ));
+                if rotary.style == Line {
+                    list = list.push(
+                        row![
+                            text("Both ways (zigzag)").size(12),
+                            PARALLEL_BOTH_WAYS.checkbox(p.params.both_ways, 15)
+                        ]
+                        .spacing(8),
+                    );
+                }
+                if rotary.style != Spiral {
+                    list = list.push(
+                        iced::widget::checkbox(rotary.angular_limits.is_some())
+                            .label("Set angular limits")
+                            .on_toggle(|v| Message::Rotary(rotary_view::Action::AngularLimits(v))),
+                    );
+                }
+            }
             Operation::Parallel(p) if tab == OperationTab::Passes => {
                 list = list.section("Passes").push(
                     row![
@@ -1280,7 +1329,9 @@ impl App {
                     );
                 }
             }
-            Operation::Parallel(p) if tab == OperationTab::Geometry => {
+            Operation::Parallel(p)
+                if tab == OperationTab::Geometry && p.params.rotary.is_none() =>
+            {
                 list = list.push(operation_picker(
                     "Tool containment",
                     "Position of the cutter relative to the selected machining area. Tool center on boundary clips the scan rows to the selected face footprint, including around openings. Smooth turns can extend beyond the ends.",
@@ -1295,6 +1346,14 @@ impl App {
                 ));
             }
             Operation::Adaptive(adaptive) if tab == OperationTab::Passes => {
+                if let Some(rotary) = adaptive.params.rotary {
+                    use cam_model::RotaryRoughStyle::{Offset, OffsetAndSpiral};
+                    list = list.section("Passes").push(operation_picker(
+                        "Rotary pass style",
+                        "Offset follows machining boundaries. Offset and Spiral uses continuous spirals where a complete band can be cleared.",
+                        self.tooltips, rotary.style, &[Offset, OffsetAndSpiral], ROTARY_ROUGH_STYLE,
+                    ));
+                }
                 list = list.section("Passes").push(
                     row![
                         label_help("Cut direction", help::CLIMB, self.tooltips),

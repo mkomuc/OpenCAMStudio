@@ -16,6 +16,26 @@ pub fn resolve_parallel(
         ExtractionRecipe::SpiralFinishing => "Spiral",
         _ => return Err("Surface finishing requires a finishing geometry binding".into()),
     };
+    resolve_surface(state, binding, strategy)
+}
+
+pub fn resolve_rotary_surface(
+    state: &GeometryState,
+    binding: &GeometryBinding,
+) -> Result<ParallelGeometry, String> {
+    match binding.recipe {
+        ExtractionRecipe::AdaptiveClearing | ExtractionRecipe::ParallelFinishing => {
+            resolve_surface(state, binding, "Rotary machining")
+        }
+        _ => Err("Rotary machining requires a solid or face selection".into()),
+    }
+}
+
+fn resolve_surface(
+    state: &GeometryState,
+    binding: &GeometryBinding,
+    strategy: &str,
+) -> Result<ParallelGeometry, String> {
     validate_adaptive_selection(state, &binding.selected)?;
     let mut out = ParallelGeometry {
         triangles: vec![],

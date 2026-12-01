@@ -3,7 +3,7 @@
 //! allowance. Display meshes never enter machining derivation.
 mod parallel;
 mod rotary;
-pub use parallel::{resolve_parallel, ParallelGeometry};
+pub use parallel::{resolve_parallel, resolve_rotary_surface, ParallelGeometry};
 pub use rotary::{
     periodic_cylinder_selection, unwrap_boundaries, wrap_cylinder, wrapped_boundary_height,
     wrapped_regions,

@@ -1299,6 +1299,7 @@ fn apply_tool_kind_fields(kind: &mut ToolKind, parsed: &BTreeMap<Field, f64>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Wrap(rotary_view::Number),
+    RotarySurface(rotary_view::SurfaceNumber),
     LiftHeight,
     OperationTop,
     StartX,
@@ -1535,6 +1536,7 @@ impl Field {
         }
         match self {
             Self::Wrap(_) => unreachable!(),
+            Self::RotarySurface(number) => number.label(),
             Field::OperationTop => "Cutting top Z (mm)",
             Field::StartX => "Start X (mm)",
             Field::StartY => "Start Y (mm)",
@@ -1694,6 +1696,7 @@ impl Field {
     fn help(self) -> &'static str {
         match self {
             Field::Wrap(_) => "Cylindrical wrap in millimetres. Radius plus offset defines the development circumference. Surface Z is the flat drawing's radial reference; the seam sets rotary zero. Cylinder selection derives radius and axis centre from CAD.",
+            Field::RotarySurface(number) => number.help(),
             Field::LiftHeight => "Distance above the cutting level for local linking moves, in millimetres. Adaptive links that withdraw from walls lift at least 0.2 mm. Other zero-height links remain at depth. Lifts are limited to clearance; distant links still retract fully.",
             Field::BoreDiameter => "Finished feature diameter at the top height.",
             Field::BoreTaper => "Positive narrows downward; negative widens downward. Undercuts are rejected.",
@@ -10360,6 +10363,17 @@ impl App {
     /// its shaft, not a (variable) flute diameter, so `ToolDiameter` reads "Shank
     /// diameter" there.
     fn field_label(&self, field: Field) -> &'static str {
+        if matches!(field, Field::AdaptiveOptimalLoad | Field::Stepdown)
+            && self
+                .parameter_operation()
+                .is_some_and(|op| op.rotary_surface().is_some())
+        {
+            return if field == Field::Stepdown {
+                "Maximum radial stepdown (mm)"
+            } else {
+                "Stepover (mm)"
+            };
+        }
         if field == Field::Engagement && matches!(self.operation_draft, Some(Operation::Pocket(_)))
         {
             return "Adaptive stepover (mm)";
@@ -10411,6 +10425,17 @@ impl App {
     /// the cutting disc, …), so the help matches the (kind-aware) label. Non-tool fields,
     /// and kinds where the generic wording already fits, fall back to `field.help()`.
     fn field_help(&self, field: Field) -> &'static str {
+        if matches!(field, Field::AdaptiveOptimalLoad | Field::Stepdown)
+            && self
+                .parameter_operation()
+                .is_some_and(|op| op.rotary_surface().is_some())
+        {
+            return if field == Field::Stepdown {
+                "Maximum change in radius between roughing layers."
+            } else {
+                "Spacing between successive offsets or the pitch of a roughing spiral."
+            };
+        }
         if field == Field::Engagement && matches!(self.operation_draft, Some(Operation::Pocket(_)))
         {
             return "Target radial width of cut along a straight wall. Tight curves can exceed this value; adaptive clearing reduces full-width slotting.";
@@ -14252,7 +14277,9 @@ fn op_kind(op: &Operation) -> &'static str {
         Operation::Thread(_) => "Thread",
         Operation::Engrave(_) => "Engrave",
         Operation::Carve(_) => "Carve",
+        Operation::Adaptive(o) if o.params.rotary.is_some() => "Rotary Roughing",
         Operation::Adaptive(_) => "3D Adaptive Clearing",
+        Operation::Parallel(o) if o.params.rotary.is_some() => "Rotary Parallel",
         Operation::Parallel(o) if o.params.scallop => "3D Scallop",
         Operation::Parallel(_) => "3D Parallel",
         Operation::Spiral(_) => "3D Spiral",
@@ -14274,6 +14301,9 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
     }
     if let Field::Wrap(number) = field {
         return op.rotary_wrap().map(|w| number.get(w));
+    }
+    if let Field::RotarySurface(number) = field {
+        return number.value(op);
     }
     match (op, field) {
         (Operation::Pocket(o), Field::LiftHeight) => Some(o.clear.lift_height),
@@ -14457,6 +14487,11 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
 
 /// Write the parsed inspector fields onto an operation.
 fn apply_op_fields(op: &mut Operation, parsed: &BTreeMap<Field, f64>) {
+    for (field, value) in parsed {
+        if let Field::RotarySurface(number) = field {
+            number.set(op, *value);
+        }
+    }
     if let Some(mut wrap) = op.rotary_wrap().cloned() {
         for (field, value) in parsed {
             if let Field::Wrap(number) = field {

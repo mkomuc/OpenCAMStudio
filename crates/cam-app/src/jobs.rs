@@ -248,6 +248,7 @@ impl JobInputs {
                 && !cancel.is_cancelled()
                 && self.document.setup().operations.iter().any(|op| {
                     op.rotary_wrap().is_some()
+                        || op.rotary_surface().is_some()
                         || (matches!(op, cam_model::Operation::Adaptive(_))
                             && self
                                 .document

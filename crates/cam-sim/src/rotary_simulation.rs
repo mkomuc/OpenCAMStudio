@@ -659,12 +659,6 @@ impl State {
                     .hypot(blank_center[2] - center[2]);
                 stock_reach.min(radius + eccentricity)
             });
-        let travel = distance(a, b) + (ba - aa).to_radians().abs() * reach;
-        let count = (travel / (c.options.resolution * 0.25)).ceil().max(1.) as usize;
-        if count > 1_000_000 || self.poses.saturating_add(count) > 5_000_000 {
-            return Err("Rotary verification exceeds the pose budget; lower simulation accuracy or shorten the run".into());
-        }
-        self.poses += count;
         let reposition = feed.is_none()
             || matches!(
                 tag.kind,
@@ -755,6 +749,15 @@ impl State {
         if active_radius == 0. && (samples.is_none() || feed.is_none()) {
             return Ok(());
         }
+        // A stock point travels at most its distance to the rotary center.
+        // For round blanks the cylinder is tighter than its enclosing box.
+        // Charge only motions that actually reach the pose loop.
+        let travel = distance(a, b) + (ba - aa).to_radians().abs() * probe_reach;
+        let count = (travel / (c.options.resolution * 0.25)).ceil().max(1.) as usize;
+        if count > 1_000_000 || self.poses.saturating_add(count) > 5_000_000 {
+            return Err("Rotary verification exceeds the pose budget; lower simulation accuracy or shorten the run".into());
+        }
+        self.poses += count;
         // Bound the search window between neighbouring poses as well.
         let pad = travel / count as f64 * 0.5;
         let flat_cutting = !reposition

@@ -2,6 +2,114 @@
 use crate::{EntityRef, GeometryBinding, Operation, ResolvedOperationHeights};
 pub use cam_cldata::RotaryAxis;
 
+/// Surface toolpaths take their axis and centre from the setup's round blank.
+/// Axial limits are setup coordinates; angles are absolute rotary degrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RotarySurface {
+    pub axial_limits: Option<[f64; 2]>,
+    pub tool_offset: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotaryFinishStyle {
+    #[default]
+    Line,
+    Circular,
+    Spiral,
+}
+
+impl std::fmt::Display for RotaryFinishStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Line => "Line",
+            Self::Circular => "Circular",
+            Self::Spiral => "Spiral",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RotaryFinishing {
+    pub surface: RotarySurface,
+    pub style: RotaryFinishStyle,
+    pub angular_stepover: f64,
+    pub angular_limits: Option<[f64; 2]>,
+}
+
+impl Default for RotaryFinishing {
+    fn default() -> Self {
+        Self {
+            surface: RotarySurface::default(),
+            style: RotaryFinishStyle::Line,
+            angular_stepover: 2.,
+            angular_limits: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RotaryRoughStyle {
+    #[default]
+    Offset,
+    OffsetAndSpiral,
+}
+
+impl std::fmt::Display for RotaryRoughStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Offset => "Offset",
+            Self::OffsetAndSpiral => "Offset and Spiral",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RotaryRoughing {
+    pub surface: RotarySurface,
+    pub style: RotaryRoughStyle,
+    /// Optional innermost cutter-tip radius. Outer radius comes from the blank.
+    pub inner_radius: Option<f64>,
+}
+
+impl Operation {
+    pub fn rotary_surface(&self) -> Option<RotarySurface> {
+        match self {
+            Self::Parallel(op) => op.params.rotary.map(|rotary| rotary.surface),
+            Self::Adaptive(op) => op.params.rotary.map(|rotary| rotary.surface),
+            _ => None,
+        }
+    }
+
+    pub fn supports_rotary_surface(&self) -> bool {
+        matches!(self, Self::Adaptive(_) | Self::Parallel(_))
+    }
+
+    pub fn set_rotary_surface(&mut self, enabled: bool) {
+        match self {
+            Self::Parallel(op) => {
+                op.params.rotary = enabled.then(|| op.params.rotary.unwrap_or_default());
+            }
+            Self::Adaptive(op) => {
+                op.params.rotary = enabled.then(|| op.params.rotary.unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+
+    pub fn rotary_surface_mut(&mut self) -> Option<&mut RotarySurface> {
+        match self {
+            Self::Parallel(op) => op.params.rotary.as_mut().map(|rotary| &mut rotary.surface),
+            Self::Adaptive(op) => op.params.rotary.as_mut().map(|rotary| &mut rotary.surface),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RotaryMachiningOrder {
     #[default]

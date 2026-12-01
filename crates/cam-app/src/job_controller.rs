@@ -630,6 +630,12 @@ impl AppController {
                 if op.rotary_wrap().is_some() {
                     bytes.extend_from_slice(&cam_toolpath::ROTARY_WRAP_REVISION.to_le_bytes());
                 }
+                if op.rotary_surface().is_some() {
+                    bytes.extend_from_slice(&cam_toolpath::ROTARY_SURFACE_REVISION.to_le_bytes());
+                    bytes.extend_from_slice(
+                        &serde_json::to_vec(&setup.heights).expect("setup heights serialize"),
+                    );
+                }
                 if matches!(op, Operation::Adaptive(_)) {
                     bytes.extend_from_slice(
                         &cam_toolpath::AdaptiveStrategy::DOMAIN_REVISION.to_le_bytes(),

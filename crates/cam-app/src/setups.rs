@@ -87,6 +87,9 @@ impl AppController {
             if operation.rotary_wrap().is_some() {
                 return Err("An operation cannot be both indexed and wrapped".into());
             }
+            if operation.rotary_surface().is_some() {
+                return Err("An operation cannot combine indexing with rotary cutting".into());
+            }
         }
         if self.document().rotary_indexes.get(&id) == index.as_ref() {
             return Ok(());
@@ -1022,6 +1025,9 @@ impl AppController {
             } else {
                 document.rotary_indexes.remove(&id);
             }
+        }
+        if operation.rotary_surface().is_some() && document.rotary_indexes.contains_key(&id) {
+            return Err("An operation cannot combine indexing with rotary cutting".into());
         }
         let automatic = document
             .rotary_indexes

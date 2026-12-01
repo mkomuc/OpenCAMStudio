@@ -183,7 +183,10 @@ settings! {
         MachiningType::ThreeAxis => RotaryAction::Enable(false),
         MachiningType::Indexed => RotaryAction::Indexed(true),
         MachiningType::Wrap => RotaryAction::Enable(true),
+        MachiningType::RotarySurface => RotaryAction::Surface,
     });
+    ROTARY_FINISH_STYLE: cam_model::RotaryFinishStyle = "rotaryFinishStyle", |op| matches!(op, Operation::Parallel(_)).then_some(Default::default()), |style| Message::Rotary(RotaryAction::FinishStyle(style));
+    ROTARY_ROUGH_STYLE: cam_model::RotaryRoughStyle = "rotaryRoughStyle", |op| matches!(op, Operation::Adaptive(_)).then_some(Default::default()), |style| Message::Rotary(RotaryAction::RoughStyle(style));
     ROTARY_AXIS: RotaryAxis = "indexAxis", |_| Some(RotaryIndex::default().axis), |value| Message::Rotary(RotaryAction::IndexAxis(value));
     ROTARY_ANGLE_MODE: IndexMode = "indexAngleMode", |op| Some(if op.supports_automatic_index() { IndexMode::Auto } else { IndexMode::Manual }), |value| Message::Rotary(RotaryAction::IndexMode(value));
     ROTARY_ORDER: RotaryMachiningOrder = "indexMachiningOrder", |_| Some(RotaryMachiningOrder::default()), |value| Message::Rotary(RotaryAction::IndexOrder(value));
@@ -497,6 +500,10 @@ impl App {
         };
         match (message, op) {
             (Message::Rotary(RotaryAction::Enable(true)), op) => op.supports_rotary_wrap(),
+            (Message::Rotary(RotaryAction::Surface), op) => op.supports_rotary_surface(),
+            (Message::Rotary(RotaryAction::FinishStyle(_) | RotaryAction::RoughStyle(_)), op) => {
+                op.rotary_surface().is_some()
+            }
             (Message::Rotary(RotaryAction::IndexMode(IndexMode::Auto)), op) => {
                 self.rotary_index_draft.is_some() && op.supports_automatic_index()
             }

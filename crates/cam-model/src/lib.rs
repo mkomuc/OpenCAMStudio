@@ -12,8 +12,8 @@
 mod cutting_data;
 mod rotary;
 pub use rotary::{
-    AutomaticRotaryIndex, ResolvedIndexedCut, RotaryAxis, RotaryIndex, RotaryMachiningOrder,
-    RotaryWrap,
+    AutomaticRotaryIndex, ResolvedIndexedCut, RotaryAxis, RotaryFinishStyle, RotaryFinishing,
+    RotaryIndex, RotaryMachiningOrder, RotaryRoughStyle, RotaryRoughing, RotarySurface, RotaryWrap,
 };
 mod cutting_forces;
 pub use cutting_forces::{CuttingEngagement, CuttingForceEstimate, CuttingLoad};

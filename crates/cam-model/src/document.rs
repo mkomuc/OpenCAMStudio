@@ -114,7 +114,9 @@ use crate::{BoreOp, Tool};
 /// v53: machine-managed tool-change positioning and absolute height entry.
 /// v54: preferred and minimum pocket helix diameters.
 /// v55: helix ramp clearance above the entry surface.
-pub const SCHEMA_VERSION: u32 = 56;
+/// v56: strategy-specific feed heights and drilling entry planes.
+/// v57: model-driven rotary roughing and finishing modes.
+pub const SCHEMA_VERSION: u32 = 57;
 
 /// How repeated instances are traversed when executing a pattern.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1554,6 +1556,8 @@ pub struct AdaptiveOp {
 /// explicit; invalid or unsupported combinations stop generation with an error.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AdaptiveParams {
+    #[serde(default)]
+    pub rotary: Option<crate::RotaryRoughing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_clearance: Option<f64>,
     /// Vertical lift above the cutting level during stay-down transitions, mm.
@@ -1656,6 +1660,7 @@ impl AdaptiveParams {
 impl Default for AdaptiveParams {
     fn default() -> Self {
         Self {
+            rotary: None,
             ramp_clearance: Some(Plunge::DEFAULT_RAMP_CLEARANCE),
             lift_height: default_adaptive_lift_height(),
             lead_in_radius: default_adaptive_lead_radius(),

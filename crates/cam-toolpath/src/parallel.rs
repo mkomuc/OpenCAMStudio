@@ -42,7 +42,7 @@ fn inside(p: V, t: &[V; 3]) -> bool {
 }
 /// Maximum triangle height minus the spherical cutter profile. Includes face,
 /// edge and vertex contact (vertical triangles included).
-fn drop_ball(p: V, t: &[V; 3], r: f64) -> Option<f64> {
+pub(crate) fn drop_ball(p: V, t: &[V; 3], r: f64) -> Option<f64> {
     let mut best = f64::NEG_INFINITY;
     let mut candidate = |q: V| {
         let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2);
@@ -782,7 +782,7 @@ impl PassLinker<'_, '_> {
 }
 
 // Maximum triangle Z inside a disk, for cylindrical flute protection.
-fn flat_height(p: V, t: &[V; 3], r: f64) -> Option<f64> {
+pub(crate) fn flat_height(p: V, t: &[V; 3], r: f64) -> Option<f64> {
     let mut best = f64::NEG_INFINITY;
     for i in 0..3 {
         let a = t[i];

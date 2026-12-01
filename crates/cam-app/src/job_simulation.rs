@@ -441,6 +441,7 @@ impl JobInputs {
                 self.document
                     .operation_is_included(self.document.setup().id, op.id())
                     && (op.rotary_wrap().is_some()
+                        || op.rotary_surface().is_some()
                         || self.document.rotary_indexes.contains_key(&op.id()))
             })
     }

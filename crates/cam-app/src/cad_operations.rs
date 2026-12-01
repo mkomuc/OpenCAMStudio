@@ -1157,6 +1157,7 @@ fn resolve_document_input(
             continue;
         }
         if operation.rotary_wrap().is_some()
+            || operation.rotary_surface().is_some()
             || document.rotary_indexes.contains_key(&operation.id())
             || document
                 .geometry
