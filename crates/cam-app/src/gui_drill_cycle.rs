@@ -101,8 +101,8 @@ pub(super) fn help(mode: DrillCycleMode) -> &'static str {
     match mode {
         DrillCycleMode::RapidOut => "Feeds straight to the hole bottom, then rapids back to the retract plane.",
         DrillCycleMode::Counterboring => "Feeds to the hole bottom and pauses for the Dwelling Period before the rapid withdrawal.",
-        DrillCycleMode::ChipBreaking => "Feeds in pecks with short withdrawals to break chips. Accumulated Pecking Depth controls when the drill pulls out to the retract plane.",
-        DrillCycleMode::DeepDrilling => "Pulls the drill out to the retract plane between every peck, then rapids back above the previous depth.",
+        DrillCycleMode::ChipBreaking => "Feeds in pecks with short withdrawals to break chips. Accumulated Pecking Depth controls when the drill pulls out to the height where feeding began.",
+        DrillCycleMode::DeepDrilling => "Withdraws to the height where feeding began between pecks, then rapids back above the previous depth.",
     }
 }
 

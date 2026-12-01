@@ -428,7 +428,6 @@ impl PocketStrategy {
         // adaptive departures and re-entries still use the configured leads.
         let job = crate::clearing::ClearJob {
             lift_height: op.clear.lift_height,
-            keep_tool_down: op.clear.keep_tool_down && helix.is_some(),
             id: op.id,
             simplification_tolerance: crate::frontadvance::SIMPLIFY_EPS,
             radius: r,
@@ -509,6 +508,11 @@ impl PocketStrategy {
                 &program,
                 op.clear.feed,
                 2. * tool.diameter,
+                Some(crate::linking::PocketLift {
+                    height: op.clear.lift_height,
+                    clearance: env.heights.clearance,
+                    ring_guard: &guard,
+                }),
                 |a, b| crate::linking::contained(&link_guard, a, b),
                 cancel,
             );
@@ -934,6 +938,7 @@ fn emit_with_finishing(
                     if op.clear.keep_tool_down && helix.is_some() {
                         WallApproach::AfterRetract {
                             max_distance: 4. * radius,
+                            lift_height: op.clear.lift_height,
                             move_seam: op.start.is_none(),
                         }
                     } else {
@@ -1441,7 +1446,11 @@ mod tests {
         assert!(!linked.has_errors(), "{:?}", linked.diagnostics);
         linked.program.validate().unwrap();
         assert_eq!(helix_entries(&linked), 1);
-        assert_eq!(plunges(&linked), 0);
+        assert_eq!(plunges(&linked), 1);
+        assert!(linked.program.steps().windows(2).any(|pair| matches!(pair,
+            [Step::Linear { to: above, .. }, Step::Linear { to: floor, tag, .. }]
+                if tag.kind == MoveKind::Plunge && above.x == floor.x && above.y == floor.y
+                    && (above.z - floor.z - 0.2).abs() < 1e-9)));
         assert_eq!(retracts(&linked), 1);
         assert_eq!(leadin_arcs(&linked).len(), leadin_arcs(&lifted).len());
         assert!(finish_length(&linked) >= finish_length(&lifted));

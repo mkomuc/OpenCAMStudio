@@ -1,17 +1,22 @@
-//! Replace a clearance round trip only when its at-depth link is certified.
+//! Replace a clearance round trip when a shorter feed link fits.
 use cam_cldata::{ArcDir, MoveKind, Point3, Program, Step, Tag};
 use cam_geo::{Point, Polygon};
 
 use crate::CancelToken;
 
-/// Preserve all cutting/entry motions and the final retract. Only the intervening
-/// approach is removed; the replacement is always fed, never a rapid in stock.
-/// An entry starting above the current floor can only be shortened when it is a
-/// vertical straight plunge. Sloping ramps and helices retain their original start.
+pub(crate) struct PocketLift<'a> {
+    pub height: f64,
+    pub clearance: f64,
+    pub ring_guard: &'a [Polygon],
+}
+
+/// Preserve the cutting motions and final retract. Sloping ramps and helices
+/// retain their original start; a straight plunge can start lower.
 pub(crate) fn keep_down(
     program: &Program,
     feed: f64,
     max_distance: f64,
+    pocket: Option<PocketLift<'_>>,
     safe: impl Fn(Point, Point) -> bool,
     cancel: &CancelToken,
 ) -> Program {
@@ -23,17 +28,24 @@ pub(crate) fn keep_down(
         if cancel.is_cancelled() {
             return Program::new();
         }
-        if let (Some(from), Step::Rapid { tag, .. }) = (current, &steps[i]) {
-            if tag.kind == MoveKind::Retract {
+        if let (Some(from), Step::Rapid { to: raised, tag }) = (current, &steps[i]) {
+            let ring_retract = tag.kind == MoveKind::Link
+                && pocket.as_ref().is_some_and(|p| raised.z == p.clearance)
+                && same_xy(from, *raised)
+                && raised.z > from.z;
+            if tag.kind == MoveKind::Retract || ring_retract {
                 let mut j = i + 1;
                 let mut arrival = None;
                 while let Some(step) = steps.get(j) {
                     match step {
-                        Step::Rapid { to, tag } if tag.kind == MoveKind::Link => {
+                        Step::Rapid { to, tag: next }
+                            if next.kind == MoveKind::Link && next.op_id == tag.op_id =>
+                        {
                             arrival = Some(*to);
                         }
-                        Step::Linear { to, tag, .. }
-                            if tag.kind == MoveKind::Link
+                        Step::Linear { to, tag: next, .. }
+                            if next.kind == MoveKind::Link
+                                && next.op_id == tag.op_id
                                 && arrival.is_some_and(|p: Point3| same_xy(p, *to)) =>
                         {
                             arrival = Some(*to);
@@ -50,15 +62,25 @@ pub(crate) fn keep_down(
                     let straight = matches!(steps.get(j), Some(Step::Linear { to: end, .. })
                         if same_xy(to, *end) && end.z <= from.z + 1e-9);
                     let distance = (from.x - to.x).hypot(from.y - to.y);
-                    if entry && ((to.z - from.z).abs() <= 1e-9 || to.z > from.z && straight) {
+                    let link_z = from.z + pocket.as_ref().map_or(0.0, |p| p.height);
+                    if entry
+                        && pocket.as_ref().is_none_or(|p| link_z < p.clearance)
+                        && ((to.z - from.z).abs() <= 1e-9 || to.z > from.z && straight)
+                    {
                         let link_tag = Tag {
                             kind: MoveKind::Link,
                             ..*tag
                         };
-                        let at = Point3::new(to.x, to.y, from.z);
-                        let path = if distance <= max_distance
-                            && safe(Point::new(from.x, from.y), Point::new(to.x, to.y))
-                        {
+                        let at = Point3::new(to.x, to.y, link_z);
+                        let a = Point::new(from.x, from.y);
+                        let b = Point::new(to.x, to.y);
+                        let direct = distance <= max_distance
+                            && if let Some(p) = pocket.as_ref().filter(|_| ring_retract) {
+                                contained(p.ring_guard, a, b)
+                            } else {
+                                safe(a, b)
+                            };
+                        let path = if direct {
                             Some(if distance > 1e-9 {
                                 vec![Step::Linear {
                                     to: at,
@@ -78,10 +100,18 @@ pub(crate) fn keep_down(
                             retrace(&steps[..i], from, at, feed, link_tag, cancel)
                         };
                         if let Some(path) = path {
+                            let mut arrival_z = from.z;
+                            if !path.is_empty() {
+                                feed_z(&mut result, from, link_z, feed, link_tag);
+                                arrival_z = link_z;
+                            }
                             for step in path {
                                 result.push(step);
                             }
-                            current = Some(at);
+                            let reached = Point3::new(at.x, at.y, arrival_z);
+                            let entry_z = arrival_z.min(to.z);
+                            feed_z(&mut result, reached, entry_z, feed, link_tag);
+                            current = Some(Point3::new(at.x, at.y, entry_z));
                             i = j;
                             continue;
                         }
@@ -100,8 +130,18 @@ pub(crate) fn keep_down(
     result
 }
 
+pub(crate) fn feed_z(program: &mut Program, from: Point3, z: f64, feed: f64, tag: Tag) {
+    if (from.z - z).abs() > 1e-9 {
+        program.push(Step::Linear {
+            to: Point3::new(from.x, from.y, z),
+            feed,
+            tag,
+        });
+    }
+}
+
 /// A long or obstructed shortcut may still return along the preceding pass.
-/// Reverse exact feed geometry, including arcs; stop at any lift or change of Z.
+/// Reverse the XY feed geometry at the link height and stop at any change of Z.
 fn retrace(
     steps: &[Step],
     from: Point3,
@@ -128,15 +168,16 @@ fn retrace(
         if (start.z - from.z).abs() > 1e-9 {
             return None;
         }
+        let raised = Point3::new(start.x, start.y, to.z);
         let step = match &steps[i] {
             Step::Linear { .. } => Step::Linear {
-                to: start,
+                to: raised,
                 feed,
                 tag,
             },
             Step::Arc { center, dir, .. } => Step::Arc {
-                end: start,
-                center: *center,
+                end: raised,
+                center: Point3::new(center.x, center.y, center.z + (to.z - from.z)),
                 dir: match dir {
                     ArcDir::Cw => ArcDir::Ccw,
                     ArcDir::Ccw => ArcDir::Cw,
@@ -302,7 +343,7 @@ mod tests {
                 to: at(8., top + 5.),
                 tag: tag(MoveKind::Retract),
             });
-            let down = keep_down(&p, 300., 10., |_, _| true, &CancelToken::new());
+            let down = keep_down(&p, 300., 10., None, |_, _| true, &CancelToken::new());
             down.validate().unwrap();
             let sim = simulate(
                 &down,
@@ -377,7 +418,7 @@ mod tests {
             to: Point3::new(2., 2., 26.),
             tag: tag(MoveKind::Retract),
         });
-        let down = keep_down(&p, 300., 1., |_, _| false, &CancelToken::new());
+        let down = keep_down(&p, 300., 1., None, |_, _| false, &CancelToken::new());
         down.validate().unwrap();
         assert!(
             matches!(&down.steps()[4..6], [Step::Linear { tag: line, .. },
@@ -424,7 +465,7 @@ mod tests {
             tag: Tag::new(1, MoveKind::Plunge),
         });
         let token = CancelToken::new();
-        assert_eq!(keep_down(&p, 300., 20., |_, _| false, &token), p);
-        assert_eq!(keep_down(&p, 300., 5., |_, _| true, &token), p);
+        assert_eq!(keep_down(&p, 300., 20., None, |_, _| false, &token), p);
+        assert_eq!(keep_down(&p, 300., 5., None, |_, _| true, &token), p);
     }
 }

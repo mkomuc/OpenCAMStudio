@@ -83,6 +83,10 @@ impl App {
             }
             let value = self.fields.get(&field).cloned().unwrap_or_default();
             let (label, help) = match (op, field) {
+                (Operation::Pocket(_), Field::LiftHeight) => (
+                    self.field_label(field),
+                    "Distance above the cutting level for local repositioning, including links made with Keep tool down. Enter zero to link at cutting depth.",
+                ),
                 (Operation::Adaptive(_), Field::LeadInSize) => (
                     "Lead-in arc radius (mm)",
                     "Radius of the tangent arc into the cut from a cleared link. Zero disables the arc.",
@@ -273,7 +277,7 @@ impl App {
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    KEEP_TOOL_DOWN_HELP,
+                    "Replace eligible clearance retracts with local repositioning at the configured Lift height. Moves that need clearance still retract.",
                     self.tooltips,
                 ));
                 leads.push(operation_picker(

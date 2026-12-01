@@ -12,7 +12,7 @@ pub(super) fn height_help(plane: cam_model::HeightPlaneKind) -> &'static str {
     match plane {
         Plane::Clearance => "Clearance is the safe height for rapid travel between features. Choose a reference and offset along setup Z that clears the workpiece and fixtures.",
         Plane::Retract => "Retract is the return height between passes or plunges. Choose its reference and setup-Z offset above material that must be cleared.",
-        Plane::Feed => "Feed height is where the approach changes from rapid travel to the plunge feed. Choose a reference and setup-Z offset, or disable this optional plane to use the normal strategy approach.",
+        Plane::Feed => "Feed height sets where the tool switches from rapid motion to entry feed. Drill cycles also use it for full peck retracts. Turn it off to use the strategy’s lead-in, ramp, or plunge approach.",
         Plane::Top => "Top is the upper cutting reference. Choose a model, stock, contour or other available reference and apply an offset along setup Z.",
         Plane::Bottom => "Bottom is the lower cutting limit. Choose its reference and setup-Z offset to set the final machining depth.",
     }

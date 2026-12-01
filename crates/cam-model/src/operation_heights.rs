@@ -158,7 +158,7 @@ impl Default for OperationHeightSettings {
             planes: [
                 HeightDefinition::new(Plane(Retract), 10.),
                 HeightDefinition::new(StockTop, 5.),
-                HeightDefinition::new(Plane(Top), 5.),
+                HeightDefinition::new(Disabled, 5.),
                 HeightDefinition::new(StockTop, 0.),
                 HeightDefinition::new(SelectedContours, 0.),
             ],
@@ -166,6 +166,27 @@ impl Default for OperationHeightSettings {
         }
     }
 }
+
+impl Operation {
+    /// Strategies with a dedicated rapid-to-feed plane in their Heights tab.
+    pub fn supports_feed_height(&self) -> bool {
+        match self {
+            Self::Profile(_)
+            | Self::Drill(_)
+            | Self::Face(_)
+            | Self::Chamfer(_)
+            | Self::Engrave(_)
+            | Self::Carve(_) => true,
+            Self::Pocket(pocket) => !pocket.clear.pocket_adaptive_enabled(),
+            Self::Adaptive(_)
+            | Self::Parallel(_)
+            | Self::Spiral(_)
+            | Self::Bore(_)
+            | Self::Thread(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolvedOperationHeights {
     pub stock_top: f64,
@@ -1370,7 +1391,7 @@ mod tests {
         assert_eq!(legacy_cutting(&unbound, &doc.setup().heights), heights);
     }
     #[test]
-    fn screenshot_defaults_resolve_dependencies_and_follow_stock_changes() {
+    fn default_heights_follow_stock_changes_with_feed_height_disabled() {
         let mut doc = doc();
         let settings = OperationHeightSettings::default();
         let resolved = settings.resolve(&doc, &doc.setup().operations[0]).unwrap();
@@ -1382,7 +1403,7 @@ mod tests {
                 resolved.top,
                 resolved.bottom
             ),
-            (25., 15., Some(15.), 10., -4.)
+            (25., 15., None, 10., -4.)
         );
         doc.setup_mut().stock = Stock::BoundingBox {
             x_offset: 0.,
@@ -1399,7 +1420,7 @@ mod tests {
                 next.top,
                 next.bottom
             ),
-            (27., 17., Some(17.), 12., -4.)
+            (27., 17., None, 12., -4.)
         );
     }
     #[test]
@@ -1411,7 +1432,6 @@ mod tests {
             HeightReference::Plane(HeightPlaneKind::Clearance);
         assert!(settings.resolve(&doc, op).unwrap_err().contains("Circular"));
         settings = OperationHeightSettings::default();
-        settings.definition_mut(HeightPlaneKind::Feed).reference = HeightReference::Disabled;
         settings
             .definition_mut(HeightPlaneKind::Clearance)
             .reference = HeightReference::Plane(HeightPlaneKind::Feed);

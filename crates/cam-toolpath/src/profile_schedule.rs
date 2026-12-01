@@ -73,6 +73,7 @@ pub(super) fn compute(op: &ProfileOp, env: &JobEnv, cancel: &CancelToken) -> Str
                     &result.program,
                     op.feed,
                     2. * tool.diameter,
+                    None,
                     |a, b| crate::linking::contained(&guard, a, b),
                     cancel,
                 );

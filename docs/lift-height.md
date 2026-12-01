@@ -10,9 +10,13 @@ returns to Z −5 mm before the next cut. This helps keep the tool off the floor
 during transitions and reduces witness marks.
 
 Local concentric ring links in **Pocket** can lift and traverse at cutting feed,
-then use the selected plunge, ramp or helix to return to depth. In **3D Adaptive**,
-joins that cut into stock stay at cutting depth. Verified floor links rise along
-the lead-out arc, traverse at lift height, then descend along the lead-in arc.
+then return to cutting depth. **Keep tool down** replaces eligible clearance
+retracts with local links at the configured lift height. Set the lift height to
+zero for links at cutting depth.
+
+In **3D Adaptive**, joins that cut into stock stay at cutting depth. Verified
+floor links rise along the lead-out arc, traverse at lift height, then descend
+along the lead-in arc.
 Set their radii independently under **Leads and transitions**. Both default to
 **0.6 mm**. A zero radius disables that arc. When an arc cannot fit in the cleared
 area, the link can lift or descend vertically at a verified point.
