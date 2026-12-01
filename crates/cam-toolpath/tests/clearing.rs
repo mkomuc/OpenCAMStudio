@@ -625,6 +625,68 @@ fn lifted_pocket_links_preserve_floor_coverage_and_simulate_clean() {
 }
 
 #[test]
+fn keep_tool_down_replaces_clearance_retracts_with_the_requested_lift() {
+    let mut doc = pocket_doc();
+    let Operation::Pocket(op) = &mut doc.setups[0].operations[0] else {
+        unreachable!()
+    };
+    op.clear.multiple_depths.enabled = false;
+    op.clear.adaptive_enabled = Some(false);
+    op.maximum_stepover = Some(2.);
+    op.boundary = rect(0., 0., 29., 19.5);
+    op.islands = vec![Contour::new(
+        (0..36)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 36.;
+                Point::new(11. + 2.5 * angle.cos(), 10.5 + 2.5 * angle.sin())
+            })
+            .collect(),
+    )];
+    op.clear.lead_in = Lead::Arc { radius: 0.6 };
+    op.clear.lead_out = Lead::Arc { radius: 0.6 };
+    op.clear.lift_height = 0.2;
+    doc.setups[0].tools[0].diameter = 3.0;
+    let (lifted, _) = post(&doc, "pocket-local-lift");
+    let Operation::Pocket(op) = &mut doc.setups[0].operations[0] else {
+        unreachable!()
+    };
+    op.clear.keep_tool_down = true;
+    let (down, _) = post(&doc, "pocket-local-keep-down");
+
+    let raises = |program: &Program| {
+        let (mut clearance, mut local) = (0, 0);
+        for pair in program.steps().windows(2) {
+            let from = match &pair[0] {
+                Step::Linear { to, .. } | Step::Rapid { to, .. } | Step::Arc { end: to, .. } => to,
+                _ => continue,
+            };
+            match &pair[1] {
+                Step::Rapid { to, .. } if to.z == CLEARANCE && from.z < to.z => clearance += 1,
+                Step::Linear { to, tag, .. }
+                    if tag.kind == MoveKind::Link
+                        && from.x == to.x
+                        && from.y == to.y
+                        && ((to.z - from.z) - 0.2).abs() < 1e-9 =>
+                {
+                    local += 1;
+                }
+                _ => {}
+            }
+        }
+        (clearance, local)
+    };
+    let (clearance, local) = raises(&lifted);
+    let (down_clearance, down_local) = raises(&down);
+    assert!(
+        down_clearance < clearance,
+        "{down_clearance} >= {clearance}"
+    );
+    assert!(down_local > local, "{down_local} <= {local}");
+    assert!(matches!(down.steps().last(), Some(Step::Rapid { tag, .. })
+        if tag.kind == MoveKind::Retract || tag.kind == MoveKind::Traverse));
+}
+
+#[test]
 fn concentric_pocket_clears_lobes_that_disappear_before_the_next_ring() {
     let mut doc = pocket_doc();
     let setup = &mut doc.setups[0];
@@ -1223,6 +1285,7 @@ fn keep_down_depth_and_finishing_passes_verify_on_raised_synthetic_stock() {
                         p.depth = 0.;
                         p.clear.stepdown = 6.;
                         p.clear.keep_tool_down = down;
+                        p.clear.lift_height = 0.2;
                         p.clear.lead_in = Lead::Arc { radius: 2. };
                         p.clear.lead_out = Lead::Arc { radius: 2. };
                         p.finishing.enabled = finishing;

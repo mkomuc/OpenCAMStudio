@@ -415,8 +415,15 @@ pub(crate) fn automatic_wall_start(pts: &[Point]) -> Point {
 
 pub(crate) enum WallApproach {
     Clearance,
-    FromRing { max_distance: f64, lift_height: f64 },
-    AfterRetract { max_distance: f64, move_seam: bool },
+    FromRing {
+        max_distance: f64,
+        lift_height: f64,
+    },
+    AfterRetract {
+        max_distance: f64,
+        lift_height: f64,
+        move_seam: bool,
+    },
 }
 
 /// The point immediately before a vertical retract from this pass's depth.
@@ -479,19 +486,22 @@ pub(crate) fn emit_wall_ring(
     };
     let mut ri = rotate(seed);
     let (mut eff_in, mut entry) = entry_at(&ri);
-    let mut at_depth = None;
+    let mut local_link = None;
     if let WallApproach::AfterRetract {
         max_distance,
+        lift_height,
         move_seam,
     } = approach_mode
     {
-        if let Some(from) = retracted_at_depth(prog, id, z) {
+        if let Some(from) =
+            retracted_at_depth(prog, id, z).filter(|_| z + lift_height < h.clearance)
+        {
             let reachable = |point: Point| {
                 point.distance_sq(from) <= max_distance.powi(2)
                     && crate::linking::contained(guard, from, point)
             };
             if reachable(entry) {
-                at_depth = Some(from);
+                local_link = Some((from, z + lift_height));
             } else if move_seam {
                 let nearby = rotate(from);
                 let (nearby_lead, nearby_entry) = entry_at(&nearby);
@@ -499,7 +509,7 @@ pub(crate) fn emit_wall_ring(
                     ri = nearby;
                     eff_in = nearby_lead;
                     entry = nearby_entry;
-                    at_depth = Some(from);
+                    local_link = Some((from, z + lift_height));
                 }
             }
         }
@@ -519,15 +529,30 @@ pub(crate) fn emit_wall_ring(
     // The ramp descends *along the lead* — through air, meeting the wall at `start` —
     // and then along the ring. So the lead is handed to the entry rather than emitted
     // after it.
-    let ramped = if let Some(from) = at_depth {
+    let ramped = if let Some((from, link_z)) = local_link {
         prog.steps.pop();
         if from.distance_sq(entry) > 1e-18 {
+            crate::linking::feed_z(
+                prog,
+                Point3::new(from.x, from.y, z),
+                link_z,
+                feed,
+                Tag::new(id, MoveKind::Link),
+            );
             // The link can cut the reserved wall stock, so feed it as a cut.
+            let arrival = Point3::new(entry.x, entry.y, link_z);
             prog.push(Step::Linear {
-                to: Point3::new(entry.x, entry.y, z),
+                to: arrival,
                 feed,
                 tag: cut,
             });
+            crate::linking::feed_z(
+                prog,
+                arrival,
+                z,
+                plunge_feed,
+                Tag::new(id, MoveKind::Plunge),
+            );
         }
         None
     } else {
