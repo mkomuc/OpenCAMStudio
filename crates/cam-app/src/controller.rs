@@ -297,6 +297,8 @@ pub struct AppController {
     processing_time_jobs: crate::jobs::JobService,
     #[cfg(feature = "gui")]
     processing_time_estimates: BTreeMap<String, cam_cldata::ProcessingTime>,
+    #[cfg(feature = "gui")]
+    playback_stock: crate::jobs::PlaybackStock,
     simulation_accuracy: f32,
     block_export_on_verification_errors: bool,
     operation_id_floor: u32,
@@ -635,6 +637,8 @@ impl AppController {
             processing_time_jobs: Default::default(),
             #[cfg(feature = "gui")]
             processing_time_estimates: Default::default(),
+            #[cfg(feature = "gui")]
+            playback_stock: Default::default(),
             simulation_accuracy: 1.0,
             block_export_on_verification_errors: true,
             operation_id_floor: 0,

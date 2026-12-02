@@ -92,6 +92,7 @@ impl AppController {
             frame_error,
             preview_program: None,
             preview_resolution: None,
+            preview_rotary_frame: None,
             preview_initial_stock: None,
             toolpath_preview: false,
             planning_only: false,
@@ -370,9 +371,15 @@ impl AppController {
     }
 
     #[cfg(feature = "gui")]
+    pub(crate) fn playback_jobs(&self, source: &JobStamp) -> crate::jobs::JobService {
+        self.jobs.playback(&self.playback_stock, source.clone())
+    }
+
+    #[cfg(feature = "gui")]
     pub(super) fn clear_cached_runs(&mut self) {
         self.verified_setups.clear();
         self.verified_scopes.clear();
+        self.playback_stock = Default::default();
         self.processing_time_jobs.cancel();
         self.processing_time_estimates.clear();
     }

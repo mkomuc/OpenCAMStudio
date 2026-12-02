@@ -246,6 +246,7 @@ pub(super) struct SimulationPlayer {
     pub position: f64,
     requested: f64,
     rendered: f64,
+    waiting_for_position: bool,
     pub playing: bool,
     pub speed: f64,
     error: Option<String>,
@@ -319,6 +320,16 @@ impl SimulationPlayer {
             Arc::make_mut(&mut inputs.document).excluded_operations = excluded.clone();
         }
         inputs.preview_resolution = Some(inputs.stock_resolution(&outcome.program));
+        inputs.preview_rotary_frame =
+            outcome
+                .program
+                .steps()
+                .iter()
+                .rev()
+                .find_map(|step| match step {
+                    Step::Rotary { axis, center, .. } => Some((*axis, *center)),
+                    _ => None,
+                });
         inputs.preview_initial_stock = outcome.initial_stock_snapshot.clone();
         let mut geometry = controller.geometry_state().clone();
         let setup = controller.inspection_setup();
@@ -337,12 +348,13 @@ impl SimulationPlayer {
                     });
         }
         let target = Arc::new(CadScene::from_geometry(&geometry, &Default::default()));
+        let jobs = controller.playback_jobs(&source);
         let mut player = Self {
             source,
             inputs,
             timeline,
             path_operation: operation,
-            jobs: JobService::default(),
+            jobs,
             force_jobs: JobService::default(),
             force_trace: None,
             force_error: None,
@@ -352,6 +364,7 @@ impl SimulationPlayer {
             position,
             requested: position,
             rendered: position,
+            waiting_for_position: true,
             playing: false,
             speed: 1.,
             error: None,
@@ -399,6 +412,7 @@ impl SimulationPlayer {
         self.playing = false;
         self.position = seconds.clamp(0., self.timeline.duration);
         self.last_tick = Instant::now();
+        self.waiting_for_position = true;
         self.request_frame();
     }
     pub fn seek_end(&mut self, end: bool) {
@@ -477,6 +491,7 @@ impl SimulationPlayer {
         self.last_tick = Instant::now();
     }
     pub fn tick(&mut self) {
+        let waiting = self.waiting_for_position;
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
@@ -487,6 +502,7 @@ impl SimulationPlayer {
             } else {
                 self.playing = false;
                 self.rendered = self.requested;
+                self.waiting_for_position = false;
                 let reason = result
                     .outcome
                     .diagnostics
@@ -507,7 +523,7 @@ impl SimulationPlayer {
                 self.refresh_display();
             }
         }
-        if self.playing {
+        if self.playing && !waiting && !self.waiting_for_position {
             self.position = (self.position + elapsed * self.speed).min(self.timeline.duration);
             if self.position >= self.timeline.duration {
                 self.playing = false;
@@ -549,6 +565,7 @@ impl SimulationPlayer {
                 // frame finishes; never publish material removed after contact.
                 self.preview.program = self.timeline.prefix(time);
                 self.display_token = Arc::new(());
+                self.waiting_for_position = true;
                 self.request_frame();
                 return;
             }
@@ -609,6 +626,7 @@ impl SimulationPlayer {
         self.preview = frame.outcome;
         self.rendered = frame.position;
         self.stock_position = frame.stock_position;
+        self.waiting_for_position = false;
         self.refresh_display();
     }
     pub(super) fn collision_active(&self) -> bool {
@@ -619,6 +637,22 @@ impl SimulationPlayer {
             || self.jobs.needs_poll()
             || self.force_jobs.needs_poll()
             || self.comparison.pending()
+    }
+
+    fn frame_status(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
+        if !self.waiting_for_position {
+            return None;
+        }
+        if let Some(progress) = self.jobs.progress() {
+            if progress.phase == crate::JobPhase::Verification && progress.total > 0 {
+                let percent = 100. * progress.completed as f64 / progress.total as f64;
+                return Some(format!("Preparing stock for this position · {percent:.0}%"));
+            }
+        }
+        Some("Preparing stock for this position…".into())
     }
     pub(super) fn rotary_pose(&self) -> Option<(cam_cldata::RotaryAxis, Point3, f64)> {
         self.preview
@@ -775,7 +809,7 @@ impl SimulationPlayer {
                     ))
                     .size(12),
                     text(format!("{:.0}%", self.position / duration * 100.)).size(12),
-                    text(self.error.as_deref().unwrap_or("")).size(12),
+                    text(self.frame_status().unwrap_or_default()).size(12),
                     text(format!("Speed {:.2}×", self.speed)).size(12),
                     slider(0.25..=10., self.speed, Message::SimulationSpeed)
                         .step(0.25)
@@ -930,6 +964,45 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+
+    #[test]
+    fn play_waits_at_the_selected_position_until_stock_is_ready() {
+        let mut player = collision_player();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        player.jobs.set_test_hook(Arc::new(move |_| {
+            entered.send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        player.seek(0.);
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        player.toggle();
+        player.last_tick = Instant::now() - Duration::from_secs(2);
+        player.tick();
+        assert!(player.playing);
+        assert_eq!(player.position, 0.);
+        assert!(player.frame_status().unwrap().contains("Preparing stock"));
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.waiting_for_position {
+            player.tick();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(player.position, 0.);
+        assert!(player.frame_status().is_none());
+        player.jobs.set_test_hook(Arc::new(|_| {}));
+        player.last_tick = Instant::now() - Duration::from_millis(20);
+        player.tick();
+        assert!(player.position > 0.);
+    }
+
     pub(super) fn collision_player() -> SimulationPlayer {
         let mut controller = AppController::new(crate::default_machine());
         controller.edit_setup(|setup| {
@@ -1002,6 +1075,7 @@ mod tests {
             position: 0.,
             requested: 0.,
             rendered: 0.,
+            waiting_for_position: false,
             playing: false,
             speed: 10.,
             error: None,
@@ -1324,6 +1398,7 @@ mod tests {
             position: 0.,
             requested: 0.,
             rendered: 0.,
+            waiting_for_position: false,
             playing: false,
             speed: 1.,
             error: None,

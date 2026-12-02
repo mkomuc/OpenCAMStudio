@@ -320,7 +320,7 @@ impl App {
                 player.configure(&self.settings.simulation, self.settings.view.stock_color);
                 self.show_stock = true;
                 self.simulation = Some(player);
-                self.status = "Simulation ready. Press Play or drag the timeline.".into();
+                self.status = "Simulation open. Press Play or drag the timeline.".into();
             }
             Err(error) => self.report_error(error),
         }

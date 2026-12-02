@@ -27,6 +27,18 @@ struct Frame {
     center: Point3,
 }
 impl Frame {
+    fn same_axis(self, other: Self) -> bool {
+        self.axis == other.axis
+            && match self.axis {
+                RotaryAxis::A => {
+                    (self.center.y - other.center.y).hypot(self.center.z - other.center.z) <= 1e-6
+                }
+                RotaryAxis::B => {
+                    (self.center.x - other.center.x).hypot(self.center.z - other.center.z) <= 1e-6
+                }
+            }
+    }
+
     fn material(self, p: Point3, angle: f64) -> Point3 {
         self.axis.material_point(p, self.center, angle)
     }
@@ -154,15 +166,21 @@ struct State {
 
 /// Bounded stock checkpoints let edits and reordered operations reuse their
 /// unchanged verified prefix. The interpolated final step is disposable.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RotarySimulationCache {
     config: Option<Config>,
     steps: Vec<Step>,
     state: Option<State>,
     checkpoints: Vec<(usize, State)>,
     without_volume_tracking: bool,
+    reference_frame: Option<(RotaryAxis, Point3)>,
 }
 impl RotarySimulationCache {
+    /// Keep a verified program's physical stock frame when simulating its prefixes.
+    pub fn set_reference_frame(&mut self, frame: Option<(RotaryAxis, Point3)>) {
+        self.reference_frame = frame;
+    }
+
     /// Disable unused volume accounting for geometry-only consumers. Enabled by
     /// default; when disabled, `SimResult::removed_volume` is zero. Changing this
     /// setting invalidates incompatible checkpoints on the next simulation.
@@ -197,6 +215,7 @@ impl RotarySimulationCache {
             tools,
             initial.map(|v| v.0),
             surface_sources,
+            self.reference_frame,
         )?;
         config.volume_tracking = !self.without_volume_tracking;
         if cancelled() {
@@ -227,6 +246,18 @@ impl RotarySimulationCache {
         // Only commit new checkpoints after the traversal completes. Cancellation
         // keeps previously verified checkpoints usable by a replacement job.
         let mut checkpoints = self.checkpoints.clone();
+        // An appended operation can turn the cached end into a new boundary.
+        // The reused prefix won't visit that step in the loop below.
+        if reusable
+            && checkpoints.last().is_none_or(|(count, _)| *count != start)
+            && program.steps()[..start]
+                .iter()
+                .rev()
+                .find_map(Step::tag)
+                .is_some_and(|tag| operation_changes(tag.op_id, &program.steps()[start..]))
+        {
+            keep_checkpoint(&mut checkpoints, start, &state);
+        }
         for index in start..stable {
             progress(index, program.steps().len());
             state.step(
@@ -237,27 +268,11 @@ impl RotarySimulationCache {
                 &mut None,
             )?;
             let current = program.steps()[index].tag().map(|tag| tag.op_id);
-            let next = program
-                .steps()
-                .get(index + 1)
-                .and_then(Step::tag)
-                .map(|tag| tag.op_id);
-            if current.is_some() && current != next {
-                let limit = (64 * 1024 * 1024 / state.field.storage_bytes().max(1)).clamp(1, 8);
-                checkpoints.push((index + 1, state.clone()));
-                while checkpoints.len() > limit {
-                    let remove = if checkpoints.len() <= 2 {
-                        0
-                    } else {
-                        (0..checkpoints.len() - 1)
-                            .min_by_key(|&i| {
-                                let previous = if i == 0 { 0 } else { checkpoints[i - 1].0 };
-                                checkpoints[i + 1].0 - previous
-                            })
-                            .unwrap()
-                    };
-                    checkpoints.remove(remove);
-                }
+            // Coolant, spindle and tool-change commands can occur between
+            // motions. Keep the bounded checkpoints for actual operation
+            // boundaries so those commands cannot evict useful starting stock.
+            if current.is_some_and(|id| operation_changes(id, &program.steps()[index + 1..])) {
+                keep_checkpoint(&mut checkpoints, index + 1, &state);
             }
         }
         if cancelled() {
@@ -282,6 +297,31 @@ impl RotarySimulationCache {
     }
 }
 
+fn operation_changes(id: u32, steps: &[Step]) -> bool {
+    steps
+        .iter()
+        .find_map(Step::tag)
+        .is_some_and(|next| next.op_id != id)
+}
+
+fn keep_checkpoint(checkpoints: &mut Vec<(usize, State)>, count: usize, state: &State) {
+    let limit = (64 * 1024 * 1024 / state.field.storage_bytes().max(1)).clamp(1, 8);
+    checkpoints.push((count, state.clone()));
+    while checkpoints.len() > limit {
+        let remove = if checkpoints.len() <= 2 {
+            0
+        } else {
+            (0..checkpoints.len() - 1)
+                .min_by_key(|&i| {
+                    let previous = if i == 0 { 0 } else { checkpoints[i - 1].0 };
+                    checkpoints[i + 1].0 - previous
+                })
+                .unwrap()
+        };
+        checkpoints.remove(remove);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_rotary_removal_controlled(
     program: &Program,
@@ -299,7 +339,7 @@ pub fn analyze_rotary_removal_controlled(
     if initial.is_some_and(|f| !f.matches_grid(min, max, options.resolution)) {
         return Err("Initial rotary stock must use the requested bounds and resolution".into());
     }
-    let config = config(program, min, max, options, tools, None, false)?;
+    let config = config(program, min, max, options, tools, None, false, None)?;
     let mut state = State::new(&config, initial);
     let mut samples = Some(Vec::new());
     for (index, step) in program.steps().iter().enumerate() {
@@ -319,6 +359,7 @@ fn config(
     tools: &[RotaryTool],
     key: Option<&str>,
     sources: bool,
+    reference: Option<(RotaryAxis, Point3)>,
 ) -> Result<Config, String> {
     program
         .validate()
@@ -368,17 +409,7 @@ fn config(
                 axis: *axis,
                 center: *center,
             };
-            if frame.is_some_and(|f: Frame| {
-                f.axis != next.axis
-                    || match f.axis {
-                        RotaryAxis::A => {
-                            (f.center.y - next.center.y).hypot(f.center.z - next.center.z) > 1e-6
-                        }
-                        RotaryAxis::B => {
-                            (f.center.x - next.center.x).hypot(f.center.z - next.center.z) > 1e-6
-                        }
-                    }
-            }) {
+            if frame.is_some_and(|f: Frame| !f.same_axis(next)) {
                 return Err(
                     "Rotary simulation requires one physical rotary axis and centre per setup"
                         .into(),
@@ -390,13 +421,21 @@ fn config(
             return Err("Rotary stock verification requires computed cutter compensation".into());
         }
     }
+    let reference = reference
+        .map(|(axis, center)| Frame { axis, center })
+        .filter(|reference| {
+            [reference.center.x, reference.center.y, reference.center.z]
+                .iter()
+                .all(|value| value.is_finite())
+                && frame.is_none_or(|frame| frame.same_axis(*reference))
+        });
     Ok(Config {
         min,
         max,
         options: *options,
         tools: tools.to_vec(),
         initial_key: key.map(str::to_owned),
-        frame: frame.unwrap_or(Frame {
+        frame: reference.or(frame).unwrap_or(Frame {
             axis: RotaryAxis::A,
             center: Point3::new(0., 0., 0.),
         }),
@@ -1383,7 +1422,17 @@ mod tests {
                 resolution: 0.25,
                 tool_radius: 1.,
             };
-            let mut c = config(&p, stock.min, stock.max, &options, &[long], None, true).unwrap();
+            let mut c = config(
+                &p,
+                stock.min,
+                stock.max,
+                &options,
+                &[long],
+                None,
+                true,
+                None,
+            )
+            .unwrap();
             let mut results = Vec::new();
             for tight in [false, true] {
                 c.tight_bounds = tight;
@@ -1483,6 +1532,7 @@ mod tests {
                         &[cutter],
                         None,
                         true,
+                        None,
                     )
                     .unwrap();
                     let mut results = Vec::new();
@@ -1716,6 +1766,77 @@ mod tests {
         let b = run(&mut RotarySimulationCache::default(), &p, &stock, &[tool()]);
         assert_eq!(a.removed_volume, b.removed_volume);
     }
+    #[test]
+    fn playback_uses_verified_stock_when_operation_centres_share_the_axis() {
+        let axis = RotaryAxis::A;
+        let stock = blank(axis);
+        let mut steps = groove(axis, 0.);
+        for step in &mut steps {
+            if let Step::Rotary { center, .. } = step {
+                center.x = 10.;
+                center.y = 1e-14;
+            }
+        }
+        steps.push(Step::ToolChange { tool: 1 });
+        let boundary = Program {
+            steps: steps.clone(),
+        };
+        steps.extend(groove(axis, 90.).into_iter().map(|mut step| {
+            if let Step::Rotary { tag, .. } = &mut step {
+                tag.op_id += 1;
+            }
+            step
+        }));
+        steps.push(Step::SpindleOff);
+        let mut verified = RotarySimulationCache::default();
+        run(&mut verified, &Program { steps }, &stock, &[tool()]);
+        assert_eq!(
+            verified
+                .checkpoints
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            vec![4],
+            "the checkpoint pool should keep the operation boundary instead of shutdown commands"
+        );
+
+        let frame = Some((axis, Point3::new(0., 0., 0.)));
+        let mut playback = verified.clone();
+        playback.set_reference_frame(frame);
+        let mut first = None;
+        let cached = playback
+            .simulate_controlled(
+                &boundary,
+                stock.min,
+                stock.max,
+                &SimOptions {
+                    resolution: 0.25,
+                    tool_radius: 1.,
+                },
+                &[tool()],
+                Some(("blank", &stock.field)),
+                true,
+                &|| false,
+                |done, _| {
+                    first.get_or_insert(done);
+                },
+            )
+            .unwrap();
+        assert!(
+            first.unwrap() >= 4,
+            "playback must start from the operation boundary"
+        );
+
+        let mut cold = RotarySimulationCache::default();
+        cold.set_reference_frame(frame);
+        let fresh = run(&mut cold, &boundary, &stock, &[tool()]);
+        assert_eq!(cached.collisions, fresh.collisions);
+        assert_eq!(
+            cached.field.to_solid_mesh(stock.min[2]),
+            fresh.field.to_solid_mesh(stock.min[2])
+        );
+    }
+
     #[test]
     fn operation_checkpoints_reuse_prefix_after_append_and_edit() {
         let stock = blank(RotaryAxis::A);

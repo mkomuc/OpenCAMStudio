@@ -270,7 +270,7 @@ impl State {
 
 /// Bounded reusable simulation state for forward playback and repeated operation
 /// previews. Stock bounds, tool table and accuracy are part of the cache key.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SimulationCache {
     config: Option<Config>,
     steps: Vec<Step>,

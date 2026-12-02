@@ -80,6 +80,8 @@ pub(crate) struct JobInputs {
     pub simulation_accuracy: f32,
     /// Fixed from the full playback program so partial frames share one grid.
     pub preview_resolution: Option<f64>,
+    /// Full-program rotary frame, shared by every playback prefix.
+    pub preview_rotary_frame: Option<(cam_cldata::RotaryAxis, cam_cldata::Point3)>,
     /// Inherited material already verified on the playback program's grid.
     pub preview_initial_stock: Option<cam_sim::StockSnapshot>,
     /// Generate editable source paths without simulating stock removal.
@@ -444,9 +446,15 @@ pub(crate) struct RunOptions {
 }
 #[cfg(test)]
 type TestHook = Arc<dyn Fn(&CancelToken) + Send + Sync>;
+#[cfg(feature = "gui")]
+#[derive(Default)]
+pub(crate) struct PlaybackStock(Arc<Mutex<simulation::StockSimulationCache>>);
+
 #[derive(Default)]
 pub(crate) struct JobService {
     simulation: Arc<Mutex<simulation::StockSimulationCache>>,
+    #[cfg(feature = "gui")]
+    playback_seed: Option<(Arc<Mutex<simulation::StockSimulationCache>>, JobStamp)>,
     serial: u64,
     expected: Option<JobStamp>,
     running: Option<Running>,
@@ -458,6 +466,14 @@ pub(crate) struct JobService {
     hook: Option<TestHook>,
 }
 impl JobService {
+    #[cfg(feature = "gui")]
+    pub fn playback(&self, cache: &PlaybackStock, source: JobStamp) -> Self {
+        let mut jobs = Self::default();
+        jobs.simulation = cache.0.clone();
+        jobs.playback_seed = Some((self.simulation.clone(), source));
+        jobs
+    }
+
     #[cfg(feature = "gui")]
     pub fn start(
         &mut self,
@@ -515,6 +531,8 @@ impl JobService {
         let setup_id = request.inputs.document.active_setup_id;
         let automatic = request.options.automatic;
         let simulation = self.simulation.clone();
+        #[cfg(feature = "gui")]
+        let playback_seed = self.playback_seed.clone();
         let spawned = std::thread::Builder::new()
             .name("machining-job".into())
             .spawn(move || {
@@ -531,13 +549,33 @@ impl JobService {
                         let _ = sender.send(JobEvent::Preview(request.stamp.clone(), preview));
                     };
                     let publish: &mut dyn FnMut(PreviewUpdate) = &mut publish;
-                    request.inputs.execute_with_preview(
+                    let mut simulation = simulation.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(feature = "gui")]
+                    if let Some((verified, source)) = &playback_seed {
+                        simulation.seed_playback(source, verified);
+                    }
+                    #[cfg(feature = "gui")]
+                    let verification = request.inputs.preview_program.is_none()
+                        && !request.inputs.display_only
+                        && !request.inputs.toolpath_preview
+                        && !request.inputs.planning_only
+                        && !request.inputs.removal_analysis;
+                    #[cfg(feature = "gui")]
+                    if verification {
+                        simulation.source = None;
+                    }
+                    let outcome = request.inputs.execute_with_preview(
                         &token,
                         &mut cache,
                         &progress,
-                        &mut simulation.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut simulation,
                         cfg!(any(feature = "gui", test)).then_some(publish),
-                    )
+                    );
+                    #[cfg(feature = "gui")]
+                    if verification && outcome.completion == JobCompletion::Complete {
+                        simulation.source = Some(request.stamp.clone());
+                    }
+                    outcome
                 }))
                 .unwrap_or_else(|_| RunOutcome {
                     completion: JobCompletion::Failed,
