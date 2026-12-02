@@ -176,9 +176,7 @@ pub(super) fn compute(
                 [min.min(u), max.max(u)]
             });
         let axial = settings.axial_limits.unwrap_or(model_axial);
-        if !axial.iter().all(|v| v.is_finite()) || (axial[1] - axial[0]).abs() < 1e-8 {
-            return Err("Rotary machining requires distinct, finite front and back limits".into());
-        }
+        cam_model::RotarySurface::validate_axial_limits(axial)?;
         let full_selection = source.triangles.len() == source.selected.len();
         let mesh_error = source.error_bound;
         let contact = Contact::new(
@@ -436,17 +434,13 @@ fn finish(
         angular_limits,
         ..
     } = params.rotary.unwrap();
-    let [start, end] = angular_limits.unwrap_or([0., 360.]);
-    let span = end - start;
-    if !start.is_finite()
-        || !end.is_finite()
-        || !(1e-6..=360.000_001).contains(&span.abs())
-        || (style == RotaryFinishStyle::Spiral && angular_limits.is_some())
-    {
-        return Err(
-            "Use a nonzero angular range within one revolution. Spiral requires a full turn".into(),
-        );
+    if style == RotaryFinishStyle::Spiral && angular_limits.is_some() {
+        return Err("Spiral requires a full turn".into());
     }
+    let angles = angular_limits.unwrap_or([0., 360.]);
+    RotaryFinishing::validate_angular_limits(angles)?;
+    let [start, end] = angles;
+    let span = end - start;
     let start = start.to_radians();
     let end = start + span.to_radians();
     let tolerance = params.tolerance;

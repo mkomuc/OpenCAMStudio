@@ -81,71 +81,17 @@ impl SurfaceNumber {
         }
     }
 
-    pub(super) fn value(self, op: &Operation) -> Option<f64> {
-        let surface = op.rotary_surface()?;
+    pub(super) fn parameter(self) -> cam_model::OperationParameter {
+        use cam_model::OperationParameter as Parameter;
         match self {
-            Self::Offset => Some(surface.tool_offset),
-            Self::Front | Self::Back => surface
-                .axial_limits
-                .map(|v| v[usize::from(self == Self::Back)]),
-            Self::InnerRadius => match op {
-                Operation::Adaptive(op) => op.params.rotary.map(|r| r.inner_radius.unwrap_or(0.)),
-                _ => None,
-            },
-            Self::AngularStepover | Self::StartAngle | Self::EndAngle => {
-                let Operation::Parallel(op) = op else {
-                    return None;
-                };
-                let r = op.params.rotary?;
-                if self == Self::AngularStepover {
-                    (r.style == RotaryFinishStyle::Line).then_some(r.angular_stepover)
-                } else {
-                    r.angular_limits
-                        .map(|a| a[usize::from(self == Self::EndAngle)])
-                }
-            }
+            Self::Offset => Parameter::RotaryToolOffset,
+            Self::Front => Parameter::RotaryFrontLimit,
+            Self::Back => Parameter::RotaryBackLimit,
+            Self::AngularStepover => Parameter::RotaryAngularStepover,
+            Self::StartAngle => Parameter::RotaryStartAngle,
+            Self::EndAngle => Parameter::RotaryEndAngle,
+            Self::InnerRadius => Parameter::RotaryInnerRadius,
         }
-    }
-
-    pub(super) fn set(self, op: &mut Operation, value: f64) {
-        if self.value(op).is_none() {
-            return;
-        }
-        match self {
-            Self::Offset => op.rotary_surface_mut().unwrap().tool_offset = value,
-            Self::Front | Self::Back => {
-                op.rotary_surface_mut()
-                    .unwrap()
-                    .axial_limits
-                    .as_mut()
-                    .unwrap()[usize::from(self == Self::Back)] = value;
-            }
-            Self::InnerRadius => {
-                if let Operation::Adaptive(op) = op {
-                    op.params.rotary.as_mut().unwrap().inner_radius = (value > 0.).then_some(value);
-                }
-            }
-            Self::AngularStepover | Self::StartAngle | Self::EndAngle => {
-                if let Operation::Parallel(op) = op {
-                    let r = op.params.rotary.as_mut().unwrap();
-                    if self == Self::AngularStepover {
-                        r.angular_stepover = value;
-                    } else {
-                        r.angular_limits.as_mut().unwrap()[usize::from(self == Self::EndAngle)] =
-                            value;
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn invalid(self, value: f64) -> bool {
-        !value.is_finite()
-            || match self {
-                Self::AngularStepover => value <= 0. || value > 360.,
-                Self::InnerRadius => value < 0.,
-                _ => false,
-            }
     }
 }
 
@@ -672,7 +618,7 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center)]
         .spacing(12);
-        if let Some(surface) = op.rotary_surface() {
+        if op.rotary_surface().is_some() {
             let setup = self.controller.inspection_setup();
             let axis = match &setup.stock {
                 cam_model::Stock::FixedRound { axis, .. }
@@ -688,10 +634,17 @@ impl App {
                 },
                 _ => "Select round stock for this setup.",
             };
-            form = form.push(text(axis).size(12)).push(
-                iced::widget::checkbox(surface.axial_limits.is_some())
-                    .label("Set front and back limits")
-                    .on_toggle(|v| Message::Rotary(Action::AxialLimits(v))),
+            form = form.push(
+                row![
+                    label_help(
+                        "Rotary axis",
+                        "The round stock defines the rotary axis and center.",
+                        self.tooltips
+                    ),
+                    text(axis).size(12)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             );
             return form.into();
         }
@@ -925,37 +878,52 @@ impl App {
         .into()
     }
 
+    pub(super) fn rotary_default_axial_limits(&self) -> [f64; 2] {
+        let setup = self.controller.inspection_setup();
+        let doc = self.controller.document();
+        let axial_y =
+            doc.round_stock_geometry(setup)
+                .ok()
+                .flatten()
+                .is_some_and(|(frame, _, _)| {
+                    let axis = setup
+                        .frame
+                        .to_setup_vector(frame.to_world_vector([0., 0., 1.]));
+                    axis[1].abs() > axis[0].abs()
+                });
+        let (lo, hi) = doc.height_model_bounds_for(setup);
+        let i = usize::from(axial_y);
+        let limits = [lo[i], hi[i]];
+        if cam_model::RotarySurface::validate_axial_limits(limits).is_ok() {
+            limits
+        } else {
+            [0., 1.]
+        }
+    }
+
     pub(super) fn rotary_action(&mut self, action: Action) {
         match action {
             Action::Surface => {
+                if !self
+                    .parameter_operation()
+                    .is_some_and(|op| op.supports_rotary_surface() && op.rotary_surface().is_none())
+                {
+                    return;
+                }
                 self.rotary_index_draft = None;
                 self.rotary_pick = None;
                 self.edit_operation_draft(|op| op.set_rotary_surface(true));
                 self.refresh_operation_fields();
+                self.seed_user_rotary_surface_options();
+                self.seed_user_parameter_defaults(|_| true);
             }
             Action::AxialLimits(enabled) => {
-                let setup = self.controller.inspection_setup();
-                let doc = self.controller.document();
-                let axial_y =
-                    doc.round_stock_geometry(setup)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|(frame, _, _)| {
-                            let axis = setup
-                                .frame
-                                .to_setup_vector(frame.to_world_vector([0., 0., 1.]));
-                            axis[1].abs() > axis[0].abs()
-                        });
-                let (lo, hi) = doc.height_model_bounds_for(setup);
-                let i = usize::from(axial_y);
-                let limits = if hi[i] - lo[i] > 1e-8 {
-                    [lo[i], hi[i]]
-                } else {
-                    [0., 1.]
-                };
+                let limits = enabled.then(|| self.rotary_default_axial_limits());
                 self.edit_operation_draft(|op| {
                     if let Some(rotary) = op.rotary_surface_mut() {
-                        rotary.axial_limits = enabled.then_some(limits);
+                        if rotary.axial_limits.is_some() != enabled {
+                            rotary.axial_limits = limits;
+                        }
                     }
                 });
                 self.refresh_operation_fields();
@@ -964,7 +932,12 @@ impl App {
                 self.edit_operation_draft(|op| {
                     if let Operation::Parallel(op) = op {
                         if let Some(rotary) = &mut op.params.rotary {
-                            rotary.angular_limits = enabled.then_some([0., 180.]);
+                            if rotary.style != RotaryFinishStyle::Spiral
+                                && rotary.angular_limits.is_some() != enabled
+                            {
+                                rotary.angular_limits = enabled
+                                    .then_some(cam_model::RotaryFinishing::DEFAULT_ANGULAR_LIMITS);
+                            }
                         }
                     }
                 });
@@ -1111,8 +1084,7 @@ impl App {
                 self.rotary_index_draft = None;
                 self.rotary_index_mode = IndexMode::Manual;
                 if self
-                    .operation_draft
-                    .as_ref()
+                    .parameter_operation()
                     .and_then(Operation::rotary_surface)
                     .is_some()
                 {

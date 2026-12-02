@@ -14303,7 +14303,7 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
         return op.rotary_wrap().map(|w| number.get(w));
     }
     if let Field::RotarySurface(number) = field {
-        return number.value(op);
+        return number.parameter().value(op);
     }
     match (op, field) {
         (Operation::Pocket(o), Field::LiftHeight) => Some(o.clear.lift_height),
@@ -14487,11 +14487,6 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
 
 /// Write the parsed inspector fields onto an operation.
 fn apply_op_fields(op: &mut Operation, parsed: &BTreeMap<Field, f64>) {
-    for (field, value) in parsed {
-        if let Field::RotarySurface(number) = field {
-            number.set(op, *value);
-        }
-    }
     if let Some(mut wrap) = op.rotary_wrap().cloned() {
         for (field, value) in parsed {
             if let Field::Wrap(number) = field {

@@ -11,6 +11,16 @@ pub struct RotarySurface {
     pub tool_offset: f64,
 }
 
+impl RotarySurface {
+    pub fn validate_axial_limits([front, back]: [f64; 2]) -> Result<(), &'static str> {
+        let span = (back - front).abs();
+        if !span.is_finite() || span < 1e-8 {
+            return Err("Rotary machining requires distinct, finite front and back limits");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RotaryFinishStyle {
@@ -37,6 +47,17 @@ pub struct RotaryFinishing {
     pub style: RotaryFinishStyle,
     pub angular_stepover: f64,
     pub angular_limits: Option<[f64; 2]>,
+}
+
+impl RotaryFinishing {
+    pub const DEFAULT_ANGULAR_LIMITS: [f64; 2] = [0., 180.];
+
+    pub fn validate_angular_limits([start, end]: [f64; 2]) -> Result<(), &'static str> {
+        if !(1e-6..=360.000_001).contains(&(end - start).abs()) {
+            return Err("Use a nonzero angular range within one revolution");
+        }
+        Ok(())
+    }
 }
 
 impl Default for RotaryFinishing {

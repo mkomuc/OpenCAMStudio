@@ -14,6 +14,7 @@ pub(super) struct Editor {
 
 pub(super) fn parameter(field: Field) -> Option<OperationParameter> {
     match field {
+        Field::RotarySurface(number) => Some(number.parameter()),
         Field::CuttingSpeed => Some(OperationParameter::CuttingSpeed),
         Field::FeedPerTooth => Some(OperationParameter::FeedPerTooth),
         Field::LiftHeight => Some(OperationParameter::LiftHeight),

@@ -406,7 +406,7 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
         fields.extend(
             rotary_view::SurfaceNumber::ALL
                 .into_iter()
-                .filter(|number| number.value(op).is_some())
+                .filter(|number| number.parameter().value(op).is_some())
                 .map(Field::RotarySurface),
         );
     }
