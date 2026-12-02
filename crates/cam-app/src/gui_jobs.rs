@@ -41,15 +41,20 @@ impl App {
                 };
                 format!("Calculating toolpaths{operation}{preview}…")
             }
-            JobPhase::Verification if progress.total > 0 => format!(
-                "Verifying toolpaths{} · {:.0}%",
-                if has_preview {
+            JobPhase::Verification if progress.total > 0 => {
+                let operation = progress
+                    .operation
+                    .and_then(|id| self.controller.operation(id))
+                    .map_or("toolpaths", op_kind);
+                let preview = if has_preview {
                     " · preview is unverified"
                 } else {
                     ""
-                },
-                (progress.completed as f64 / progress.total as f64).clamp(0.0, 1.0) * 100.0
-            ),
+                };
+                let percent =
+                    (progress.completed as f64 / progress.total as f64).clamp(0.0, 1.0) * 100.0;
+                format!("Verifying {operation}{preview} · {percent:.1}%")
+            }
             JobPhase::Verification if has_preview => {
                 "Verifying toolpaths · preview is unverified…".into()
             }

@@ -388,7 +388,14 @@ impl JobInputs {
                     initial,
                     self.stock_force_surfaces,
                     &|| cancel.is_cancelled(),
-                    |done, total| progress.set(JobPhase::Verification, done, total, None),
+                    |done, total| {
+                        let operation = program
+                            .steps()
+                            .get(done)
+                            .and_then(cam_cldata::Step::tag)
+                            .map(|tag| tag.op_id);
+                        progress.set(JobPhase::Verification, done, total, operation);
+                    },
                 )
                 .map_err(Diagnostic::error);
         }

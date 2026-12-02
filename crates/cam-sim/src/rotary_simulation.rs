@@ -1158,6 +1158,70 @@ fn ray_tool(
     if matches!(profile.shape, ProfileShape::Flat) {
         return Some((lo, hi));
     }
+    if matches!(profile.shape, ProfileShape::Ball) && pad == 0. {
+        return ball_ray_interval(q, v, lo, hi, bottom + r, r);
+    }
+    curved_ray_interval(q, v, lo, hi, profile, bottom, pad)
+}
+
+/// A ball end mill is the union of a spherical tip and the cylinder above
+/// its equator. The caller has already restricted the ray to the cylinder's
+/// radius and the flute's axial limits.
+fn ball_ray_interval(
+    q: [f64; 3],
+    v: [f64; 3],
+    lo: f64,
+    hi: f64,
+    equator: f64,
+    radius: f64,
+) -> Option<(f64, f64)> {
+    let z = q[2] - equator;
+    let at_lo = z + v[2] * lo;
+    let at_hi = z + v[2] * hi;
+    if at_lo.min(at_hi) >= 0. {
+        return Some((lo, hi));
+    }
+    let cylinder = if at_lo > 0. {
+        Some((lo, hi.min(-z / v[2])))
+    } else if at_hi > 0. {
+        Some((lo.max(-z / v[2]), hi))
+    } else {
+        None
+    };
+
+    let speed_squared = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    let sphere = if speed_squared == 0. {
+        (q[0] * q[0] + q[1] * q[1] + z * z <= radius * radius).then_some((lo, hi))
+    } else {
+        let closest = -(q[0] * v[0] + q[1] * v[1] + z * v[2]) / speed_squared;
+        let x = q[0] + v[0] * closest;
+        let y = q[1] + v[1] * closest;
+        let z = z + v[2] * closest;
+        let extent_squared = radius * radius - (x * x + y * y + z * z);
+        if extent_squared < 0. {
+            None
+        } else {
+            let extent = (extent_squared / speed_squared).sqrt();
+            let a = lo.max(closest - extent);
+            let b = hi.min(closest + extent);
+            (b > a).then_some((a, b))
+        }
+    };
+    match (sphere, cylinder) {
+        (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+        (sphere, cylinder) => sphere.or(cylinder),
+    }
+}
+
+fn curved_ray_interval(
+    q: [f64; 3],
+    v: [f64; 3],
+    mut lo: f64,
+    mut hi: f64,
+    profile: ToolProfile,
+    bottom: f64,
+    pad: f64,
+) -> Option<(f64, f64)> {
     let f = |z: f64| {
         let d = (q[0] + v[0] * z).hypot(q[1] + v[1] * z);
         profile.offset((d - pad).max(0.)) + bottom - pad - (q[2] + v[2] * z)
@@ -1840,6 +1904,51 @@ mod tests {
             .unwrap_err()
             .contains("one physical"));
     }
+    #[test]
+    fn analytic_ball_matches_curved_profile_across_rotary_poses() {
+        let ball = ToolProfile {
+            radius: 3.,
+            shape: ProfileShape::Ball,
+        };
+        for angle in [0_f64, 15., 47., 89.99, 90., 135., 180., 275.] {
+            let (s, c) = angle.to_radians().sin_cos();
+            for v in [[0., s, c], [s, 0., c]] {
+                for x in [-4.3, -2.7, -0.5, 0.1, 0.9, 2.45, 3.1] {
+                    for y in [-4.1, -2.5, -0.3, 0.2, 1.4, 2.2, 3.6] {
+                        for z in [-6.5, -1.6, 0.4, 2.5, 4.1, 8.] {
+                            let q = [x, y, z];
+                            for (bottom, top) in [(0., 1.5), (0., 11.), (1.2, 13.)] {
+                                let (floor, ceiling) = (-5., 8.);
+                                let exact = ray_tool(q, v, floor, ceiling, ball, bottom, top, 0.);
+                                let numerical = ray_tool(
+                                    q,
+                                    v,
+                                    floor,
+                                    ceiling,
+                                    ToolProfile::flat(ball.radius),
+                                    bottom,
+                                    top,
+                                    0.,
+                                )
+                                .and_then(|(lo, hi)| {
+                                    curved_ray_interval(q, v, lo, hi, ball, bottom, 0.)
+                                });
+                                match (exact, numerical) {
+                                    (Some((a, b)), Some((c, d))) => assert!(
+                                        (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6,
+                                        "{q:?}, {v:?}: {exact:?} vs {numerical:?}"
+                                    ),
+                                    (None, None) => {}
+                                    _ => panic!("{q:?}, {v:?}: {exact:?} vs {numerical:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn rotated_profile_ray_matches_ball_and_cone_geometry() {
         let ball = ToolProfile {
