@@ -408,16 +408,8 @@ impl App {
         };
         let mut toolbar = row![].spacing(4).align_y(Alignment::Center);
         for &(filter, name, description) in &choices {
-            let content: Element<'_, Message> = if filter == CadFilter::Body {
-                row![icon(name, 28.), text("Select bodies").size(12)]
-                    .spacing(4)
-                    .align_y(Alignment::Center)
-                    .into()
-            } else {
-                icon(name, 28.).into()
-            };
             toolbar = toolbar.push(hint(
-                button(content)
+                button(icon(name, 28.))
                     .padding(4)
                     .style(inspector_secondary)
                     .on_press(Message::OperationGeometry(GeometryMessage::Add(filter))),
