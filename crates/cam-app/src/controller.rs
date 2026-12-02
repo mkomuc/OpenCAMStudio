@@ -45,6 +45,8 @@ mod export;
 
 #[path = "job_controller.rs"]
 mod job_controller;
+#[cfg(feature = "gui")]
+pub(crate) use job_controller::PlaybackVerification;
 
 #[path = "setups.rs"]
 mod setups;
@@ -137,6 +139,10 @@ pub struct RunOutcome {
     pub completion: JobCompletion,
     /// Provenance of a background result, checked before publication.
     pub stamp: Option<crate::JobStamp>,
+    /// The requested export target when earlier cuts were included to verify stock.
+    pub export_operation: Option<u32>,
+    /// Run-specific exclusions used when replaying the verified program.
+    pub verification_exclusions: Option<BTreeSet<u32>>,
     pub program: Program,
     pub diagnostics: Vec<Diagnostic>,
     pub scene: Scene,
@@ -179,6 +185,8 @@ pub enum ExportError {
     Cancelled,
     /// Planning has not established a completed result.
     Incomplete,
+    /// Posting the stock-verification program would also post its predecessors.
+    IncludesPredecessors(u32),
     /// The last run produced errors, so its G-code is unsafe to emit.
     HasErrors,
     /// The simulation found `n` rapid moves through remaining stock.
@@ -209,6 +217,9 @@ impl std::fmt::Display for ExportError {
             ExportError::Incomplete => write!(
                 f, "the last run is incomplete. Run the job again before exporting."
             ),
+            ExportError::IncludesPredecessors(id) => {
+                write!(f, "post operation #{id} from its operation menu.")
+            }
             ExportError::HasErrors => write!(
                 f,
                 "the last run reported errors. Fix the operations marked ⚠ in the project                  tree, then run again."
@@ -265,7 +276,7 @@ pub struct AppController {
     project_view: Option<crate::project::ProjectView>,
     /// An operation being created, awaiting a geometry pick in the viewport.
     pending_op: Option<PendingOp>,
-    outcome: Option<RunOutcome>,
+    outcome: Option<Arc<RunOutcome>>,
     nc: Option<String>,
     cad_selection: Vec<cam_model::EntityRef>,
     import_jobs: crate::import_jobs::ImportJobs<crate::cad_operations::PreparedImport>,
@@ -277,7 +288,11 @@ pub struct AppController {
     operation_cache: cam_toolpath::OperationCache,
     toolpath_fingerprints: BTreeMap<u32, String>,
     saved_verification: BTreeMap<u64, crate::project::StoredVerification>,
-    inactive_outcomes: BTreeMap<u64, RunOutcome>,
+    inactive_outcomes: BTreeMap<u64, Arc<RunOutcome>>,
+    #[cfg(feature = "gui")]
+    verified_setups: BTreeMap<u64, Arc<RunOutcome>>,
+    #[cfg(feature = "gui")]
+    verified_scopes: std::collections::VecDeque<Arc<RunOutcome>>,
     simulation_accuracy: f32,
     block_export_on_verification_errors: bool,
     operation_id_floor: u32,
@@ -608,6 +623,10 @@ impl AppController {
             toolpath_fingerprints: Default::default(),
             saved_verification: Default::default(),
             inactive_outcomes: Default::default(),
+            #[cfg(feature = "gui")]
+            verified_setups: Default::default(),
+            #[cfg(feature = "gui")]
+            verified_scopes: Default::default(),
             simulation_accuracy: 1.0,
             block_export_on_verification_errors: true,
             operation_id_floor: 0,
@@ -756,7 +775,7 @@ impl AppController {
 
     /// The most recent run, if any.
     pub fn outcome(&self) -> Option<&RunOutcome> {
-        self.outcome.as_ref()
+        self.outcome.as_deref()
     }
 
     /// The most recently exported G-code, if any.
@@ -3312,6 +3331,8 @@ impl AppController {
             .checked_add(1)
             .expect("document revision exhausted");
         self.jobs.cancel();
+        #[cfg(feature = "gui")]
+        self.clear_playback_verification();
         self.nc = None;
     }
 
@@ -3324,6 +3345,8 @@ impl AppController {
         self.jobs.cancel();
         self.outcome = None;
         self.inactive_outcomes.clear();
+        #[cfg(feature = "gui")]
+        self.clear_playback_verification();
         self.nc = None;
     }
 }
@@ -5235,10 +5258,10 @@ mod tests {
             (JobCompletion::Failed, ExportError::HasErrors),
         ] {
             // A full-looking preview is not proof of successful completion.
-            app.outcome = Some(RunOutcome {
+            app.outcome = Some(Arc::new(RunOutcome {
                 completion,
                 ..complete.clone()
-            });
+            }));
             assert_eq!(app.export_nc(), Err(expected));
             assert!(matches!(
                 app.export_nc_to(&path),

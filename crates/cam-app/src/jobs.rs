@@ -80,6 +80,8 @@ pub(crate) struct JobInputs {
     pub simulation_accuracy: f32,
     /// Fixed from the full playback program so partial frames share one grid.
     pub preview_resolution: Option<f64>,
+    /// Inherited material already verified on the playback program's grid.
+    pub preview_initial_stock: Option<cam_sim::StockSnapshot>,
     /// Generate editable source paths without simulating stock removal.
     pub toolpath_preview: bool,
     /// Skip fixture verification for browser previews.
@@ -310,6 +312,8 @@ impl JobInputs {
         RunOutcome {
             completion,
             stamp: None,
+            export_operation: None,
+            verification_exclusions: None,
             program: job.program,
             diagnostics: job.diagnostics,
             scene,
@@ -422,6 +426,7 @@ pub(crate) struct JobOutput {
 pub(crate) struct RunOptions {
     pub recompute: Vec<u32>,
     pub automatic: bool,
+    pub export_operation: Option<u32>,
 }
 #[cfg(test)]
 type TestHook = Arc<dyn Fn(&CancelToken) + Send + Sync>;
@@ -528,6 +533,15 @@ impl JobService {
                     ..Default::default()
                 });
                 outcome.stamp = Some(request.stamp.clone());
+                outcome.export_operation = request.options.export_operation;
+                if cfg!(feature = "gui")
+                    && request.inputs.preview_program.is_none()
+                    && !request.inputs.display_only
+                    && !request.inputs.toolpath_preview
+                {
+                    outcome.verification_exclusions =
+                        Some(request.inputs.document.excluded_operations.clone());
+                }
                 let _ = sender.send(JobEvent::Finished(Box::new(JobOutput {
                     stamp: request.stamp,
                     setup_id,
@@ -584,6 +598,14 @@ impl JobService {
                 .queued
                 .iter()
                 .any(|r| r.inputs.document.active_setup_id == id)
+    }
+    #[cfg(feature = "gui")]
+    pub fn pending_verification(&self, revision: u64, fingerprint: &str) -> Option<JobStamp> {
+        self.expected
+            .iter()
+            .chain(self.queued.iter().map(|request| &request.stamp))
+            .find(|stamp| stamp.revision == revision && stamp.input_fingerprint == fingerprint)
+            .cloned()
     }
     pub fn progress(&self) -> Option<JobProgress> {
         self.pending().then(|| self.progress.get())

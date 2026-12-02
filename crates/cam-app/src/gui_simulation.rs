@@ -270,11 +270,32 @@ impl SimulationPlayer {
         operation: Option<u32>,
     ) -> Result<Self, String> {
         let outcome = controller.outcome().ok_or("No toolpath to simulate.")?;
+        Self::from_verified(controller, outcome, operation, None)
+    }
+
+    pub(super) fn from_verified(
+        controller: &AppController,
+        outcome: &crate::RunOutcome,
+        operation: Option<u32>,
+        through: Option<u32>,
+    ) -> Result<Self, String> {
+        if outcome.completion != JobCompletion::Complete {
+            return Err("Complete toolpath verification before playback.".into());
+        }
         let source = outcome
             .stamp
             .clone()
             .ok_or("Run the toolpath before playback.")?;
-        let timeline = Timeline::new(&outcome.program, controller.machine().rapid_rate)?;
+        let mut timeline = Timeline::new(&outcome.program, controller.machine().rapid_rate)?;
+        if let Some(last) = through.and_then(|id| {
+            timeline
+                .steps
+                .iter()
+                .rposition(|step| step.step.tag().is_some_and(|tag| tag.op_id == id))
+        }) {
+            timeline.duration = timeline.steps[last].end;
+            timeline.steps.truncate(last + 1);
+        }
         let position = operation
             .and_then(|id| {
                 timeline.steps.iter().find_map(|step| {
@@ -294,7 +315,11 @@ impl SimulationPlayer {
             ..Default::default()
         };
         let mut inputs = controller.job_inputs();
+        if let Some(excluded) = &outcome.verification_exclusions {
+            Arc::make_mut(&mut inputs.document).excluded_operations = excluded.clone();
+        }
         inputs.preview_resolution = Some(inputs.stock_resolution(&outcome.program));
+        inputs.preview_initial_stock = outcome.initial_stock_snapshot.clone();
         let mut geometry = controller.geometry_state().clone();
         let setup = controller.inspection_setup();
         for instance in &mut geometry.instances {
@@ -348,8 +373,7 @@ impl SimulationPlayer {
         Ok(player)
     }
     pub fn current(&self, controller: &AppController) -> bool {
-        controller.revision() == self.source.revision
-            && controller.outcome().and_then(|o| o.stamp.as_ref()) == Some(&self.source)
+        controller.playback_source_current(self.inputs.document.active_setup_id, &self.source)
     }
     fn request_frame(&mut self) {
         if self.pending_frame.take().is_some() {

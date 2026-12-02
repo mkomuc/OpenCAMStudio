@@ -137,7 +137,7 @@ impl JobInputs {
                     "The first setup cannot inherit previous stock.",
                 ));
             }
-            Some(self.previous_stock(resolution, cancel, cache, progress)?)
+            Some(self.playback_or_previous_stock(resolution, cancel, cache, progress)?)
         } else {
             self.defined_round_stock(resolution, cancel)?
         };
@@ -271,7 +271,7 @@ impl JobInputs {
                 .as_ref()
                 .is_none_or(|(saved, _)| saved != key)
             {
-                let field = self.previous_stock(resolution, cancel, cache, progress)?;
+                let field = self.playback_or_previous_stock(resolution, cancel, cache, progress)?;
                 if cancel.is_cancelled() {
                     return Ok(StockSimulation::default());
                 }
@@ -689,6 +689,25 @@ impl JobInputs {
         ))
         .expect("stock dependencies serialize");
         Some(cam_model::GeometryAsset::fingerprint_source(&bytes))
+    }
+
+    fn playback_or_previous_stock(
+        &self,
+        resolution: f64,
+        cancel: &CancelToken,
+        cache: &mut OperationCache,
+        progress: &Progress,
+    ) -> Result<Heightfield, Diagnostic> {
+        if let Some((field, floor)) = self
+            .preview_initial_stock
+            .as_ref()
+            .and_then(|stock| stock.restore().ok())
+        {
+            if floor == self.min[2] && field.matches_grid(self.min, self.max, resolution) {
+                return Ok(field);
+            }
+        }
+        self.previous_stock(resolution, cancel, cache, progress)
     }
 
     /// Generate only the linked predecessor chain. A separately defined blank

@@ -1,5 +1,6 @@
 //! Background job presentation and output view.
 use super::*;
+use crate::controller::PlaybackVerification;
 use iced::widget::column;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,30 +221,45 @@ impl App {
         self.switch_workspace(Workspace::Machining);
         self.controller
             .set_simulation_accuracy(self.settings.simulation.accuracy);
+        if action == ToolpathAction::Simulate {
+            let playback_operation = self
+                .focus_ops
+                .iter()
+                .next()
+                .copied()
+                .filter(|_| self.focus_ops.len() == 1);
+            match self.controller.prepare_playback(operation, pattern) {
+                Ok(PlaybackVerification::Ready { outcome, through }) => {
+                    let player = SimulationPlayer::from_verified(
+                        &self.controller,
+                        &outcome,
+                        playback_operation,
+                        through,
+                    );
+                    self.open_simulation_player(player);
+                }
+                Ok(PlaybackVerification::Pending(stamp)) => {
+                    self.pending_simulation = Some((stamp, playback_operation));
+                    self.show_stock = true;
+                    self.status = "Preparing stock for simulation…".into();
+                }
+                Err(error) => self.status = error,
+            }
+            return iced::Task::none();
+        }
         let run = if let Some(pattern_id) = pattern {
             self.controller
                 .start_pattern_toolpath_run(pattern_id, action == ToolpathAction::Recompute)
+        } else if let Some(id) = operation.filter(|_| action == ToolpathAction::Recompute) {
+            self.controller.recompute_operation_for_playback(id)
         } else {
-            self.controller.start_toolpath_run_with_predecessors(
-                operation,
-                action == ToolpathAction::Recompute,
-                action == ToolpathAction::Simulate && operation.is_some(),
-            )
+            self.controller
+                .start_toolpath_run(operation, action == ToolpathAction::Recompute)
         };
         match run {
             Ok(stamp) => {
                 if action == ToolpathAction::Export {
                     self.pending_toolpath_export = Some(stamp.clone());
-                }
-                if action == ToolpathAction::Simulate {
-                    let operation = self
-                        .focus_ops
-                        .iter()
-                        .next()
-                        .copied()
-                        .filter(|_| self.focus_ops.len() == 1);
-                    self.pending_simulation = Some((stamp.clone(), operation));
-                    self.show_stock = true;
                 }
                 if action == ToolpathAction::ProcessingTime {
                     self.pending_processing_time =
@@ -266,7 +282,7 @@ impl App {
                 }
                 self.status = match action {
                     ToolpathAction::Recompute => "Recomputing toolpaths…",
-                    ToolpathAction::Simulate => "Simulating toolpaths…",
+                    ToolpathAction::Simulate => unreachable!(),
                     ToolpathAction::Export => "Preparing toolpaths for post processing…",
                     ToolpathAction::ProcessingTime => "Calculating processing time…",
                 }
@@ -276,6 +292,20 @@ impl App {
         }
         iced::Task::none()
     }
+
+    pub(super) fn open_simulation_player(&mut self, player: Result<SimulationPlayer, String>) {
+        match player {
+            Ok(mut player) => {
+                player.sync_force_material(&self.library);
+                player.configure(&self.settings.simulation, self.settings.view.stock_color);
+                self.show_stock = true;
+                self.simulation = Some(player);
+                self.status = "Simulation ready. Press Play or drag the timeline.".into();
+            }
+            Err(error) => self.report_error(error),
+        }
+    }
+
     pub(super) fn report_run(&mut self) {
         self.report_setup_run(self.controller.active_setup_id());
     }

@@ -2636,6 +2636,115 @@ mod tests {
     }
 
     #[test]
+    fn recalculating_an_operation_prepares_stock_and_starts_playback_without_another_run() {
+        let (mut app, ids) = tree_app();
+        app.end_setup_draft();
+        app.controller.edit_stock(|stock| {
+            *stock = cam_model::Stock::FixedBox {
+                size: [30., 30., 5.],
+                model_position: [0.; 3],
+            };
+        });
+        app.refresh_fields();
+        let node = TreeNode::Operation(ids[1]);
+        send(
+            &mut app,
+            Message::ToolpathCommand(node, ToolpathAction::Recompute),
+        );
+        drain_context_job(&mut app);
+
+        let verified = app.controller.outcome().unwrap();
+        let stamp = verified.stamp.clone();
+        let operations: BTreeSet<_> = verified
+            .program
+            .steps()
+            .iter()
+            .filter_map(Step::tag)
+            .map(|tag| tag.op_id)
+            .collect();
+        assert_eq!(operations, BTreeSet::from([ids[0], ids[1]]));
+        assert!(verified.stock_snapshot.is_some());
+        assert!(!verified.stock_indices.is_empty());
+        assert!(std::ptr::eq(
+            app.operation_preview_outcome().unwrap(),
+            verified
+        ));
+        assert!(!app.operation_preview.needs_poll());
+        assert_eq!(
+            app.controller.export_nc(),
+            Err(crate::ExportError::IncludesPredecessors(ids[1]))
+        );
+
+        send(
+            &mut app,
+            Message::ToolpathCommand(node, ToolpathAction::Simulate),
+        );
+        assert!(app.simulation.as_ref().unwrap().position > 0.);
+        assert!(!app.controller.run_needs_poll());
+        assert!(app.pending_simulation.is_none());
+        assert_eq!(app.controller.outcome().unwrap().stamp, stamp);
+    }
+
+    #[test]
+    fn setup_playback_reuses_full_verification_after_an_earlier_operation_is_recomputed() {
+        let (mut app, ids) = tree_app();
+        app.end_setup_draft();
+        app.refresh_fields();
+        let setup = TreeNode::Setup(app.controller.active_setup_id());
+        send(
+            &mut app,
+            Message::ToolpathCommand(setup, ToolpathAction::Recompute),
+        );
+        drain_context_job(&mut app);
+
+        // A selected operation can also start from its position in a verified
+        // setup even if no separately verified prefix has been calculated.
+        let operation = TreeNode::Operation(ids[1]);
+        send(
+            &mut app,
+            Message::ToolpathCommand(operation, ToolpathAction::Simulate),
+        );
+        assert!(app.simulation.as_ref().unwrap().position > 0.);
+        assert!(!app.controller.run_needs_poll());
+        send(&mut app, Message::SimulationClose);
+
+        let earlier = TreeNode::Operation(ids[0]);
+        send(
+            &mut app,
+            Message::ToolpathCommand(earlier, ToolpathAction::Recompute),
+        );
+        drain_context_job(&mut app);
+        assert!(ids
+            .iter()
+            .all(|id| app.controller.toolpath_is_up_to_date(*id)));
+        let latest = app.controller.outcome().unwrap().stamp.clone();
+
+        send(
+            &mut app,
+            Message::ToolpathCommand(setup, ToolpathAction::Simulate),
+        );
+        assert!(app.simulation.is_some());
+        assert!(!app.controller.run_needs_poll());
+        assert_eq!(app.controller.outcome().unwrap().stamp, latest);
+
+        app.controller.edit_operation(ids[0], |operation| {
+            let Operation::Drill(drill) = operation else {
+                panic!()
+            };
+            drill.depth = 1.;
+        });
+        send(
+            &mut app,
+            Message::ToolpathCommand(setup, ToolpathAction::Simulate),
+        );
+        assert!(app.simulation.is_none());
+        assert!(app.pending_simulation.is_some());
+        drain_context_job(&mut app);
+        assert!(app.simulation.is_some());
+        assert_ne!(app.controller.outcome().unwrap().stamp, latest);
+    }
+
+    #[test]
     fn context_export_is_cancelled_and_stale_targets_do_not_process_another_scope() {
         let (mut app, ids) = tree_app();
         app.end_setup_draft();

@@ -7162,19 +7162,9 @@ impl App {
                         .take_if(|(requested, _)| Some(&*requested) == stamp.as_ref())
                     {
                         if complete {
-                            match SimulationPlayer::new_for_operation(&self.controller, operation) {
-                                Ok(mut player) => {
-                                    player.sync_force_material(&self.library);
-                                    player.configure(
-                                        &self.settings.simulation,
-                                        self.settings.view.stock_color,
-                                    );
-                                    self.simulation = Some(player);
-                                    self.status =
-                                        "Simulation ready. Press Play or drag the timeline.".into();
-                                }
-                                Err(error) => self.report_error(error),
-                            }
+                            let player =
+                                SimulationPlayer::new_for_operation(&self.controller, operation);
+                            self.open_simulation_player(player);
                         }
                     }
                     if self.pending_toolpath_export.is_some()
@@ -7660,6 +7650,13 @@ impl App {
                 {
                     self.status = "Export blocked: OK or Cancel pending inspector changes and geometry selection first.".into();
                     return iced::Task::none();
+                }
+                if let Some(id) = self
+                    .controller
+                    .outcome()
+                    .and_then(|outcome| outcome.export_operation)
+                {
+                    return self.toolpath_command(TreeNode::Operation(id), ToolpathAction::Export);
                 }
                 // **Post before opening the dialog.** The refusal used to come *after*
                 // the operator had picked a folder and a filename, which reads as "saved"

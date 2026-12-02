@@ -38,6 +38,8 @@ pub(super) struct OperationPreview {
     cache_inputs: Option<(u64, u64)>,
     outcome: Option<Arc<crate::RunOutcome>>,
     completed: Vec<(PreviewKey, Arc<crate::RunOutcome>)>,
+    verified_input: Option<(PreviewKey, Option<crate::JobStamp>)>,
+    verified: Option<Arc<crate::RunOutcome>>,
 }
 
 impl App {
@@ -102,8 +104,29 @@ impl App {
             preview.key = key.clone();
         }
         let Some(key) = key.filter(|key| preview.cancelled.as_ref() != Some(key)) else {
+            preview.verified_input = None;
+            preview.verified = None;
             return;
         };
+        let verified_input = (
+            key.clone(),
+            self.controller
+                .outcome()
+                .and_then(|outcome| outcome.stamp.clone()),
+        );
+        if preview.verified_input.as_ref() != Some(&verified_input) || self.controller.run_pending()
+        {
+            preview.verified = match key.scope {
+                PreviewScope::Through(id) if !self.controller.run_pending() => {
+                    self.controller.verified_stock_through(id)
+                }
+                _ => None,
+            };
+            preview.verified_input = (!self.controller.run_pending()).then_some(verified_input);
+        }
+        if preview.verified.is_some() {
+            return;
+        }
         if preview.outcome.is_some() {
             return;
         }
@@ -229,7 +252,12 @@ impl App {
 
     pub(super) fn operation_preview_outcome(&self) -> Option<&crate::RunOutcome> {
         (self.operation_preview_key() == self.operation_preview.key)
-            .then_some(self.operation_preview.outcome.as_deref())
+            .then_some(
+                self.operation_preview
+                    .verified
+                    .as_deref()
+                    .or(self.operation_preview.outcome.as_deref()),
+            )
             .flatten()
     }
 

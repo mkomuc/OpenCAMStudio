@@ -30,6 +30,9 @@ impl AppController {
         if outcome.has_errors() {
             return Err(ExportError::HasErrors);
         }
+        if let Some(id) = outcome.export_operation {
+            return Err(ExportError::IncludesPredecessors(id));
+        }
         if self.block_export_on_verification_errors {
             type CollisionError = (CollisionKind, fn(usize) -> ExportError);
             let collision_errors: [CollisionError; 3] = [
