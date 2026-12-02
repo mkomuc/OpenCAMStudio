@@ -490,6 +490,7 @@ impl ProfileStrategy {
                 // ring sits at the tool radius.
                 let job = crate::clearing::ClearJob {
                     lift_height: 0.0,
+                    reposition_height: None,
                     id: op.id,
                     simplification_tolerance: crate::frontadvance::SIMPLIFY_EPS,
                     radius,

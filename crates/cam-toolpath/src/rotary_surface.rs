@@ -18,7 +18,7 @@ use std::f64::consts::TAU;
 const MOTION_BUDGET: usize = 2_000_000;
 const PASS_BUDGET: usize = 10_000;
 const MIN_RADIUS: f64 = 0.02;
-pub const ROTARY_SURFACE_REVISION: u32 = 2;
+pub const ROTARY_SURFACE_REVISION: u32 = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Blank {
@@ -689,8 +689,8 @@ fn fit_segment(
 mod tests {
     use super::*;
     use cam_model::{
-        AdaptiveParams, ParallelParams, ParallelTransition, RotaryRoughStyle, RotaryRoughing,
-        ScallopRetraction, Tool, ToolKind,
+        AdaptiveEntry, AdaptiveParams, ParallelParams, ParallelTransition, RotaryRoughStyle,
+        RotaryRoughing, ScallopRetraction, Tool, ToolKind,
     };
 
     fn test_case(cancel: &CancelToken) -> (Surface<'_>, Output) {
@@ -978,6 +978,124 @@ mod tests {
                 assert_eq!(tag.kind, MoveKind::Retract);
                 assert!((to.z - 8.26).abs() < 1e-8, "{to:?}");
             }
+        }
+    }
+
+    #[test]
+    fn straight_roughing_entry_plunges_at_fixed_angle_and_axial_position() {
+        let cancel = CancelToken::new();
+        for entry in [AdaptiveEntry::Straight, AdaptiveEntry::Helical] {
+            let (surface, mut output) = test_case(&cancel);
+            output.linking = Linking::adaptive(
+                AdaptiveParams {
+                    rotary: Some(RotaryRoughing {
+                        entry,
+                        ..Default::default()
+                    }),
+                    lead_in_radius: 0.,
+                    ..Default::default()
+                },
+                cam_model::EntryFeeds {
+                    ramp: Some(55.),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            output
+                .path(&surface, &[[1., 0.1, 6.], [2., 0.1, 6.]], [-5., 5.])
+                .unwrap();
+            let steps = output.program.steps();
+            let first_feed = steps
+                .iter()
+                .position(|step| matches!(step, Step::Rotary { feed: Some(_), .. }))
+                .unwrap();
+            let Step::Rotary {
+                to,
+                angle,
+                feed,
+                tag,
+                ..
+            } = &steps[first_feed]
+            else {
+                unreachable!()
+            };
+            if entry == AdaptiveEntry::Straight {
+                let Step::Rotary {
+                    to: from,
+                    angle: previous,
+                    ..
+                } = &steps[first_feed - 1]
+                else {
+                    unreachable!()
+                };
+                assert_eq!((*angle, to.x, to.y), (*previous, from.x, from.y));
+                assert!(to.z < from.z);
+                assert_eq!(*feed, Some(output.plunge));
+                assert_eq!(tag.kind, MoveKind::Plunge);
+            } else {
+                assert_eq!(*feed, Some(55.));
+                assert_eq!(tag.kind, MoveKind::LeadIn);
+            }
+        }
+    }
+
+    #[test]
+    fn roughing_retraction_policies_respect_uncut_stock_and_reuse_a_cleared_link() {
+        let cancel = CancelToken::new();
+        for (retraction, expected_retract) in [
+            (ScallopRetraction::Full, 8.),
+            (ScallopRetraction::Minimum, 7.21),
+            (ScallopRetraction::Shortest, 6.2),
+        ] {
+            let (surface, mut output) = test_case(&cancel);
+            output.linking = Linking::adaptive(
+                AdaptiveParams {
+                    rotary: Some(RotaryRoughing {
+                        entry: AdaptiveEntry::Straight,
+                        retraction,
+                        ..Default::default()
+                    }),
+                    lead_in_radius: 0.,
+                    lead_out_radius: 0.,
+                    lift_height: 0.2,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+            let axial = [-5., 5.];
+            output
+                .path(&surface, &[[1., 0., 6.], [2., 0.05, 6.]], axial)
+                .unwrap();
+            let before = output.program.len();
+            output
+                .path(&surface, &[[1.8, 0.04, 6.], [2., 0.04, 6.]], axial)
+                .unwrap();
+            let retract = |index: usize| {
+                let Step::Rotary {
+                    to,
+                    tag,
+                    feed: None,
+                    ..
+                } = &output.program.steps()[index]
+                else {
+                    panic!("expected a rotary retract");
+                };
+                assert_eq!(tag.kind, MoveKind::Retract);
+                to.z - surface.blank.center[2]
+            };
+            assert!((retract(before) - expected_retract).abs() < 1e-8);
+
+            let before = output.program.len();
+            output
+                .path(&surface, &[[2., 0.08, 6.], [1., 0.08, 6.]], axial)
+                .unwrap();
+            let Step::Rotary { to, tag, .. } = &output.program.steps()[before] else {
+                panic!("expected a rotary retract");
+            };
+            assert_eq!(tag.kind, MoveKind::Retract);
+            assert!(to.z - surface.blank.center[2] >= surface.blank.radius);
+            output.program.validate().unwrap();
         }
     }
 }

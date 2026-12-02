@@ -741,6 +741,11 @@ impl App {
             if matches!(field, Field::Wrap(_)) {
                 continue;
             }
+            if field == Field::RampFeed
+                && matches!(op, Operation::Adaptive(p) if p.params.entry_strategy() == cam_model::AdaptiveEntry::Straight)
+            {
+                continue;
+            }
             if tab == OperationTab::Linking {
                 continue; // Rendered once in the grouped linking sections.
             }

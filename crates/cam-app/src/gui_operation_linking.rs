@@ -1,6 +1,6 @@
 //! One owner for linking controls, grouped in machining order.
 use super::*;
-use cam_model::Comp;
+use cam_model::{AdaptiveEntry, Comp, ScallopRetraction};
 use iced::widget::{column, Column};
 use parameter_options::*;
 
@@ -60,6 +60,10 @@ impl App {
         section: Section,
     ) -> Vec<Element<'static, Message>> {
         let mut fields = Vec::new();
+        let adaptive = match op {
+            Operation::Adaptive(op) => Some(op.params),
+            _ => None,
+        };
         for field in self.geometry_operation_fields(op) {
             if operation_tabs::field_tab(field) != OperationTab::Linking
                 || Section::field(field) != section
@@ -78,6 +82,12 @@ impl App {
                     ))
                 || (matches!(op, Operation::Face(_))
                     && matches!(field, Field::LeadInSize | Field::LeadOutSize))
+                || adaptive.is_some_and(|params| {
+                    (field == Field::RampClearance
+                        && params.entry_strategy() == AdaptiveEntry::Straight)
+                        || (field == Field::LiftHeight
+                            && params.retraction_policy() == ScallopRetraction::Full)
+                })
             {
                 continue;
             }
@@ -94,6 +104,10 @@ impl App {
                 (Operation::Adaptive(_), Field::LeadOutSize) => (
                     "Lead-out arc radius (mm)",
                     "Radius of the tangent arc away from the cut before a cleared link. Zero disables the arc.",
+                ),
+                (Operation::Adaptive(_), Field::LiftHeight) => (
+                    self.field_label(field),
+                    "Extra height above the checked path for minimum retraction and short links.",
                 ),
                 _ => (self.field_label(field), self.field_help(field)),
             };
@@ -306,7 +320,7 @@ impl App {
                 ));
             }
             Operation::Parallel(p) => {
-                moves.push(self.finishing_retraction_control(p.params.retraction_policy()));
+                moves.push(self.retraction_control(p.params.retraction_policy()));
                 if !p.params.scallop {
                     leads.push(operation_picker(
                         "Transition type",
@@ -319,18 +333,22 @@ impl App {
                 }
             }
             Operation::Spiral(p) => {
-                moves.push(self.finishing_retraction_control(p.params.retraction));
+                moves.push(self.retraction_control(p.params.retraction));
             }
-            Operation::Adaptive(_) => {
-                moves.push(label_help(
-                    "Retract along cleared path",
-                    "The exit follows the final connected cleared path before retracting. A preferred exit resolves along this safe path.",
+            Operation::Adaptive(p) => {
+                let entry_setting = if p.params.rotary.is_some() {
+                    ROTARY_ROUGH_ENTRY
+                } else {
+                    ADAPTIVE_ENTRY
+                };
+                moves.push(self.retraction_control(p.params.retraction_policy()));
+                ramping.push(operation_picker(
+                    "Entry strategy",
+                    "Helical ramps into the cut where there is room. Straight plunges vertically at the plunge feed.",
                     self.tooltips,
-                ));
-                ramping.push(label_help(
-                    "Helical entry",
-                    "3D Adaptive Clearing uses safe helical entries near the preferred entry. Set Ramp feed on Tool to override the entry rate.",
-                    self.tooltips,
+                    p.params.entry_strategy(),
+                    &[AdaptiveEntry::Helical, AdaptiveEntry::Straight],
+                    entry_setting,
                 ));
             }
             Operation::Drill(_) => {
@@ -662,22 +680,19 @@ impl App {
         }
         controls
     }
-    fn finishing_retraction_control(
-        &self,
-        policy: cam_model::ScallopRetraction,
-    ) -> Element<'_, Message> {
+    fn retraction_control(&self, policy: ScallopRetraction) -> Element<'_, Message> {
         operation_picker(
-                    "Retraction policy",
-                    "Choose a full retract, a checked raised traverse, or a checked straight feed link between disconnected passes.",
-                    self.tooltips,
-                    policy,
-                    &[
-                        cam_model::ScallopRetraction::Full,
-                        cam_model::ScallopRetraction::Minimum,
-                        cam_model::ScallopRetraction::Shortest,
-                    ][..],
-                    RETRACTION,
-                )
+            "Retraction policy",
+            "Full retraction uses the operation’s full travel height. Minimum retraction uses a checked raised traverse. Shortest path also tries a checked local link.",
+            self.tooltips,
+            policy,
+            &[
+                ScallopRetraction::Full,
+                ScallopRetraction::Minimum,
+                ScallopRetraction::Shortest,
+            ],
+            RETRACTION,
+        )
     }
 }
 

@@ -1,6 +1,6 @@
-//! Operation height preview: machining-plane rectangles and labels.
+//! Operation height previews for planar and rotary machining.
 use super::*;
-use cam_model::{HeightPlaneKind as Plane, RotaryAxis, RotaryIndex};
+use cam_model::{HeightPlaneKind as Plane, RotaryAxis, RotaryIndex, SetupFrame};
 use canvas::path::lyon_path::math::Transform;
 use iced::advanced::text::Paragraph as _;
 
@@ -108,17 +108,21 @@ impl App {
             Color::from_rgb(0.77, 0.52, 1.),
         ];
         let names = ["Clearance", "Retract", "Feed", "Top", "Bottom"];
-        let make_plane = |plane: Plane, z, rotary_angle, corners, outlines| HeightPlane {
-            name: names[plane.index()],
-            z,
-            value_label: self.height_display_value(id, plane, z),
-            rotary_angle,
-            color: colors[plane.index()],
-            active: focused.as_deref()
-                == Some(super::height_editor::plane_input_id(plane).as_str()),
-            corners,
-            outlines,
-        };
+        let make_plane =
+            |plane: Plane, z, rotary_angle, corners, outlines, radius: Option<f64>| HeightPlane {
+                name: names[plane.index()],
+                z,
+                value_label: radius.map_or_else(
+                    || self.height_display_value(id, plane, z),
+                    |radius| self.format_height_value(plane, radius),
+                ),
+                rotary_angle,
+                color: colors[plane.index()],
+                active: focused.as_deref()
+                    == Some(super::height_editor::plane_input_id(plane).as_str()),
+                corners,
+                outlines,
+            };
         let index = self.rotary_index_draft.as_ref();
         let planes = if let Some(index) = index.filter(|index| index.uses_automatic_cad()) {
             let mut fixed = RotaryIndex {
@@ -137,7 +141,27 @@ impl App {
                         Some((fixed.axis, fixed.angle)),
                         plane_corners(&setup.frame, Some(&fixed), plane.xy, plane.z),
                         Vec::new(),
+                        None,
                     )
+                })
+                .collect()
+        } else if self.current_operation(id)?.rotary_surface().is_some() {
+            let heights = self.resolve_height_editor(id).ok()?;
+            let (axis, center, ends) = rotary_stock_axis(self.controller.document(), setup)?;
+            Plane::ALL
+                .into_iter()
+                .filter_map(|plane| {
+                    let z = heights.plane(plane)?;
+                    let radius = z - center[2];
+                    let outlines = cylinder_outlines(axis, center, radius, ends, &setup.frame)?;
+                    Some(make_plane(
+                        plane,
+                        z,
+                        None,
+                        [[0.; 3]; 4],
+                        outlines,
+                        Some(radius),
+                    ))
                 })
                 .collect()
         } else {
@@ -176,6 +200,7 @@ impl App {
                         None,
                         plane_corners(&setup.frame, index, xy, z),
                         outlines,
+                        None,
                     ))
                 })
                 .collect()
@@ -349,31 +374,56 @@ fn wrapped_plane_outlines(
     z: f64,
     min: [f64; 3],
     max: [f64; 3],
-    frame: &cam_model::SetupFrame,
+    frame: &SetupFrame,
 ) -> Vec<Vec<[f32; 3]>> {
-    let radius = wrap.effective_radius() + z - wrap.surface_z;
-    if !radius.is_finite() || radius <= 0. {
-        return Vec::new();
-    }
-    let axial = match wrap.axis {
-        cam_model::RotaryAxis::A => 0,
-        cam_model::RotaryAxis::B => 1,
+    let axial = usize::from(wrap.axis == RotaryAxis::B);
+    cylinder_outlines(
+        wrap.axis,
+        wrap.center,
+        wrap.effective_radius() + z - wrap.surface_z,
+        [min[axial], max[axial]],
+        frame,
+    )
+    .unwrap_or_default()
+}
+
+fn rotary_stock_axis(
+    document: &cam_model::Document,
+    setup: &cam_model::Setup,
+) -> Option<(RotaryAxis, [f64; 3], [f64; 2])> {
+    let (frame, min, max) = document.round_stock_geometry(setup).ok()??;
+    let to_setup = |point| setup.frame.to_setup_vector(frame.to_world_vector(point));
+    let [x, y, z] = to_setup([0., 0., 1.]);
+    let axis = if (x.abs() - 1.).abs() < 1e-8 && y.hypot(z) < 1e-8 {
+        RotaryAxis::A
+    } else if (y.abs() - 1.).abs() < 1e-8 && x.hypot(z) < 1e-8 {
+        RotaryAxis::B
+    } else {
+        return None;
     };
-    let pad = (max[axial] - min[axial]).max(1.) * 0.08;
-    let ends = [min[axial] - pad, max[axial] + pad];
+    let axial = usize::from(axis == RotaryAxis::B);
+    let [a, b] = [min[2], max[2]]
+        .map(|end| to_setup([min[0].midpoint(max[0]), min[1].midpoint(max[1]), end]));
+    Some((axis, a, [a[axial].min(b[axial]), a[axial].max(b[axial])]))
+}
+
+fn cylinder_outlines(
+    axis: RotaryAxis,
+    center: [f64; 3],
+    radius: f64,
+    [min, max]: [f64; 2],
+    frame: &SetupFrame,
+) -> Option<Vec<Vec<[f32; 3]>>> {
+    if !radius.is_finite() || radius <= 0. {
+        return None;
+    }
+    let pad = (max - min).max(1.) * 0.08;
+    let ends = [min - pad, max + pad];
     let point = |along: f64, angle: f64| {
         let (s, c) = angle.sin_cos();
-        let p = match wrap.axis {
-            cam_model::RotaryAxis::A => [
-                along,
-                wrap.center[1] + radius * s,
-                wrap.center[2] + radius * c,
-            ],
-            cam_model::RotaryAxis::B => [
-                wrap.center[0] + radius * s,
-                along,
-                wrap.center[2] + radius * c,
-            ],
+        let p = match axis {
+            RotaryAxis::A => [along, center[1] + radius * s, center[2] + radius * c],
+            RotaryAxis::B => [center[0] + radius * s, along, center[2] + radius * c],
         };
         frame.to_world_vector(p).map(|v| v as f32)
     };
@@ -390,7 +440,7 @@ fn wrapped_plane_outlines(
             .map(|along| point(along, std::f64::consts::FRAC_PI_2 * i as f64))
             .collect()
     }));
-    paths
+    Some(paths)
 }
 
 fn project(matrix: &[[f32; 4]; 4], point: [f32; 3], size: iced::Size) -> iced::Point {
@@ -600,7 +650,7 @@ impl canvas::Program<Message> for HeightOverlay {
             if points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
                 continue;
             }
-            // Wrap heights describe cylinders, so their callouts follow the end ring.
+            // Cylindrical height callouts follow the end ring.
             let t = (index as f32 + 0.5) / self.planes.len().max(1) as f32;
             let anchor = points[((points.len() - 1) as f32 * t) as usize];
             let width = text.content.chars().count() as f32 * 6.8 + 16.;
@@ -1328,6 +1378,90 @@ mod tests {
                 };
                 assert!((radius - 116.).abs() < 0.0001, "{radius}");
             }
+        }
+    }
+
+    #[test]
+    fn rotary_surface_heights_preview_stock_centered_cylinders_for_both_axes() {
+        use cam_model::{
+            HeightDefinition, HeightReference as R, Stock, StockAxis, StockOriginAxis,
+        };
+        let (mut app, _) = operation_editor();
+        let center = [7., -4., 12.];
+        app.controller.edit_setup(|setup| {
+            setup.origin = center;
+            setup.extra_origins.push(cam_model::Origin {
+                index: 2,
+                position: [0., 0., -30.],
+            });
+            setup.frame.world_from_setup.rotation = [[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]];
+        });
+        let frame = app.controller.inspection_setup().frame.clone();
+        let camera = OrbitCamera::framed([-50.; 3], [100.; 3]);
+        for (kind, axis, axial) in [
+            (OpKind::Adaptive, StockOriginAxis::X, 0),
+            (OpKind::Parallel, StockOriginAxis::Y, 1),
+        ] {
+            app.controller.edit_stock(|stock| {
+                *stock = Stock::FixedRound {
+                    diameter: 20.,
+                    inner_diameter: 0.,
+                    length: 50.,
+                    position: 0.5,
+                    tube: false,
+                    axis: Some(StockAxis::Origin { origin_axis: axis }),
+                };
+            });
+            let operation = app.controller.operation_template(kind, 1);
+            app.controller.add_operation(operation);
+            let id = app.controller.selected_operation().unwrap().id();
+            app.begin_operation_draft(id);
+            app.operation_draft.as_mut().unwrap().set_work_offset(2);
+            app.rotary_action(rotary_view::Action::Surface);
+            assert!(app
+                .current_operation(id)
+                .unwrap()
+                .rotary_surface()
+                .is_some());
+            for (plane, reference, offset) in [
+                (Plane::Top, R::StockTop, 0.),
+                (Plane::Bottom, R::Plane(Plane::Top), -3.),
+                (Plane::Feed, R::Disabled, 0.),
+                (Plane::Retract, R::Plane(Plane::Top), 4.),
+                (Plane::Clearance, R::Plane(Plane::Retract), 6.),
+            ] {
+                *app.height_draft.as_mut().unwrap().definition_mut(plane) =
+                    HeightDefinition::new(reference, offset);
+                app.height_offsets.insert(plane, fmt_num(offset));
+            }
+            let overlay = app.height_preview(camera, 0.).unwrap();
+            assert_eq!(overlay.planes.len(), 4);
+            for (plane, radius) in overlay.planes.iter().zip([20., 14., 10., 7.]) {
+                assert_eq!(plane.value_label, fmt_num(radius));
+                assert_eq!(plane.outlines.len(), 6);
+                let [first, last] = [0, 1].map(|i| {
+                    let ring = &plane.outlines[i];
+                    assert_eq!(ring.first(), ring.last());
+                    let end = frame.to_setup_vector(ring[0].map(f64::from))[axial];
+                    for point in ring {
+                        let point = frame.to_setup_vector(point.map(f64::from));
+                        assert!((point[axial] - end).abs() < 1e-4);
+                        let distance =
+                            (point[1 - axial] - center[1 - axial]).hypot(point[2] - center[2]);
+                        assert!((distance - radius).abs() < 1e-4);
+                    }
+                    end
+                });
+                assert!((last - first - 58.).abs() < 1e-4);
+            }
+            let _ = app.update(Message::HeightOffsetChanged(
+                Plane::Clearance,
+                "7.25".into(),
+            ));
+            let _ = app.update(Message::HeightOffsetChanged(Plane::Bottom, "-10".into()));
+            let overlay = app.height_preview(camera, 0.).unwrap();
+            assert_eq!(overlay.planes[0].value_label, "21.25");
+            assert!(overlay.planes.iter().all(|plane| plane.name != "Bottom"));
         }
     }
 }

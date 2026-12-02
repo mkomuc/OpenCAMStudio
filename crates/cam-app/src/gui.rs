@@ -3379,6 +3379,7 @@ enum Message {
     PassTransitionChanged(cam_model::ParallelTransition),
     ScallopSmoothingToggled(bool),
     ScallopRetractionChanged(cam_model::ScallopRetraction),
+    AdaptiveEntryChanged(cam_model::AdaptiveEntry),
     ScallopOrderChanged(cam_model::ScallopOrder),
     SpiralModeChanged(cam_model::SpiralMode),
     SpiralOrderChanged(cam_model::SpiralOrder),
@@ -8959,10 +8960,26 @@ impl App {
                     }
                     Operation::Parallel(p) => p.params.retraction = policy,
                     Operation::Spiral(p) => p.params.retraction = policy,
+                    Operation::Adaptive(p) => {
+                        if let Some(rotary) = &mut p.params.rotary {
+                            rotary.retraction = policy;
+                        } else {
+                            p.params.retraction = policy;
+                        }
+                    }
                     _ => {}
                 });
                 self.refresh_operation_fields();
             }
+            Message::AdaptiveEntryChanged(entry) => self.edit_operation_draft(|op| {
+                if let Operation::Adaptive(op) = op {
+                    if let Some(rotary) = &mut op.params.rotary {
+                        rotary.entry = entry;
+                    } else {
+                        op.params.entry = entry;
+                    }
+                }
+            }),
             Message::ScallopOrderChanged(order) => {
                 self.edit_operation_draft(|op| {
                     if let Operation::Parallel(p) = op {

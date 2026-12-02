@@ -27,6 +27,9 @@ use crate::CancelToken;
 pub(crate) struct ClearJob<'a> {
     /// Lift above each cutting level for local links, limited to clearance.
     pub lift_height: f64,
+    /// Certified air height for 3D adaptive repositioning. With no override,
+    /// use checked floor links and the full clearance plane for other moves.
+    pub reposition_height: Option<f64>,
     /// Operation id, stamped onto emitted tags.
     pub id: u32,
     /// Frontier and corner-detection simplification tolerance, mm; 0 disables it.
@@ -541,6 +544,7 @@ fn clear_concentric(
             job.guard,
             reversed,
             heights,
+            job.reposition_height,
             levels,
             1.5 * spacing,
             cancel,
@@ -783,7 +787,18 @@ fn emit_adaptive_moves_with_travel(
             }
             if links.peek().is_some_and(|link| link.start == i) {
                 let link = links.next().unwrap();
-                link.emit(prog, job, z, link_z);
+                if let Some(height) = job.reposition_height {
+                    let from = moves[i - 1].0;
+                    let to = moves[link.end].0;
+                    adaptive_reposition(prog, from, to, height, job.id);
+                    prog.push(Step::Linear {
+                        to: Point3::new(to.x, to.y, z),
+                        feed: job.plunge_feed,
+                        tag: plunge_tag,
+                    });
+                } else {
+                    link.emit(prog, job, z, link_z);
+                }
                 linked_through = link.end;
                 continue;
             }
@@ -861,14 +876,8 @@ fn emit_adaptive_moves_with_travel(
                 // The first entry of each level is different — that one *is* into solid, and it
                 // is emitted above with the full strategy.
                 let from = moves[i - 1].0;
-                prog.push(Step::Rapid {
-                    to: Point3::new(from.x, from.y, h.clearance),
-                    tag: retract,
-                });
-                prog.push(Step::Rapid {
-                    to: Point3::new(p.x, p.y, h.clearance),
-                    tag: link,
-                });
+                let height = job.reposition_height.unwrap_or(h.clearance);
+                adaptive_reposition(prog, from, p, height, job.id);
                 // **Rapid to the lower of `from_z` and the stock top; feed the rest at
                 // cutting feed.**
                 //
@@ -900,7 +909,7 @@ fn emit_adaptive_moves_with_travel(
                 // `FLOOR_CLEARANCE` short — the cleared air is only cleared in the
                 // model, and a cusp the last pass left standing is invisible to it.
                 prog.push(Step::Rapid {
-                    to: Point3::new(p.x, p.y, crate::emit::rapid_floor(from_z, h)),
+                    to: Point3::new(p.x, p.y, crate::emit::rapid_floor(from_z, h).min(height)),
                     tag: link,
                 });
                 prog.push(Step::Linear {
@@ -969,6 +978,17 @@ fn emit_adaptive_moves_with_travel(
     Ok(())
 }
 
+fn adaptive_reposition(program: &mut Program, from: Point, to: Point, height: f64, id: u32) {
+    program.push(Step::Rapid {
+        to: Point3::new(from.x, from.y, height),
+        tag: Tag::new(id, MoveKind::Retract),
+    });
+    program.push(Step::Rapid {
+        to: Point3::new(to.x, to.y, height),
+        tag: Tag::new(id, MoveKind::Link),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1029,7 @@ mod tests {
     fn frame_clearjob(clearing: Clearing) -> ClearJob<'static> {
         ClearJob {
             lift_height: 0.0,
+            reposition_height: None,
             id: 7,
             simplification_tolerance: crate::frontadvance::SIMPLIFY_EPS,
             radius: 3.0,
@@ -1334,6 +1355,44 @@ mod tests {
                 matches!(&program.steps()[cutting - 1], Step::Linear { to, tag, .. }
                 if tag.kind == MoveKind::Plunge && *to == Point3::new(20., 10., -3.))
             );
+        }
+    }
+
+    #[test]
+    fn adaptive_air_transfers_use_full_minimum_or_cleared_floor_height() {
+        let path = crate::frontadvance::LinkedFrontier {
+            moves: vec![
+                (Point::new(10., 10.), false),
+                (Point::new(20., 10.), true),
+                (Point::new(15., 10.), true),
+                (Point::new(15., 12.), true),
+                (Point::new(25., 10.), false),
+                (Point::new(26., 10.), true),
+            ],
+            air: vec![false, false, true, false, false, false],
+            feed_links: vec![false; 6],
+        };
+        let heights = Heights::new(5., 2., 0.);
+        for (height, cleared_z, disconnected_z) in
+            [(Some(5.), 5., 5.), (Some(2.), 2., 2.), (None, -2.8, 5.)]
+        {
+            let mut job = frame_clearjob(frame_job());
+            job.reposition_height = height;
+            let links =
+                crate::adaptive_linking::floor_links(&path, &job, true, &CancelToken::new());
+            assert_eq!(links.len(), 1);
+            let mut program = Program::new();
+            emit_3d_adaptive(&mut program, &path, &links, &job, &heights, &[-3.]).unwrap();
+            program.validate().unwrap();
+            for (x, z) in [(15., cleared_z), (25., disconnected_z)] {
+                assert!(
+                    program.steps().iter().any(|step| matches!(
+                        step, Step::Rapid { to, tag }
+                            if tag.kind == MoveKind::Link && *to == Point3::new(x, 10., z)
+                    )),
+                    "expected rapid to X{x} at Z{z}"
+                );
+            }
         }
     }
 

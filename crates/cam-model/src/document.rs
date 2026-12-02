@@ -1552,12 +1552,34 @@ pub struct AdaptiveOp {
     pub params: AdaptiveParams,
 }
 
+/// Entry motion for 3D adaptive roughing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptiveEntry {
+    #[default]
+    Helical,
+    Straight,
+}
+
+impl std::fmt::Display for AdaptiveEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Helical => "Helical",
+            Self::Straight => "Straight",
+        })
+    }
+}
+
 /// Controls for 3D adaptive roughing. The engagement controls are deliberately
 /// explicit; invalid or unsupported combinations stop generation with an error.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AdaptiveParams {
     #[serde(default)]
     pub rotary: Option<crate::RotaryRoughing>,
+    #[serde(default)]
+    pub entry: crate::AdaptiveEntry,
+    #[serde(default = "AdaptiveParams::default_retraction")]
+    pub retraction: crate::ScallopRetraction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp_clearance: Option<f64>,
     /// Vertical lift above the cutting level during stay-down transitions, mm.
@@ -1642,6 +1664,18 @@ fn default_adaptive_fine_stepdown() -> f64 {
 }
 
 impl AdaptiveParams {
+    fn default_retraction() -> crate::ScallopRetraction {
+        crate::ScallopRetraction::Shortest
+    }
+
+    pub fn entry_strategy(self) -> crate::AdaptiveEntry {
+        self.rotary.map_or(self.entry, |rotary| rotary.entry)
+    }
+
+    pub fn retraction_policy(self) -> crate::ScallopRetraction {
+        self.rotary.map_or(self.retraction, |rotary| rotary.retraction)
+    }
+
     fn legacy_default() -> Self {
         Self {
             ramp_clearance: None,
@@ -1661,6 +1695,8 @@ impl Default for AdaptiveParams {
     fn default() -> Self {
         Self {
             rotary: None,
+            entry: crate::AdaptiveEntry::default(),
+            retraction: Self::default_retraction(),
             ramp_clearance: Some(Plunge::DEFAULT_RAMP_CLEARANCE),
             lift_height: default_adaptive_lift_height(),
             lead_in_radius: default_adaptive_lead_radius(),
@@ -1691,6 +1727,8 @@ mod adaptive_params_tests {
         assert_eq!(clear.lift_height, 0.0);
         assert_eq!(AdaptiveParams::default().ramp_clearance, Some(2.5));
         assert_eq!(adaptive.ramp_clearance, None);
+        assert_eq!(adaptive.entry, super::AdaptiveEntry::Helical);
+        assert_eq!(adaptive.retraction, crate::ScallopRetraction::Shortest);
         assert_eq!(adaptive.lift_height, 0.2);
         assert_eq!(adaptive.lead_in_radius, 0.6);
         assert_eq!(adaptive.lead_out_radius, 0.6);

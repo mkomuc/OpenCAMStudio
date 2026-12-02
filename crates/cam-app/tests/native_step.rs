@@ -166,6 +166,9 @@ fn rotary_surface_resolves_height_references_before_planning() {
                 Operation::Adaptive(op) => {
                     op.params.stepdown = 1.;
                     op.params.optimal_load = 1.5;
+                    let rotary = op.params.rotary.as_mut().unwrap();
+                    rotary.entry = AdaptiveEntry::Straight;
+                    rotary.retraction = ScallopRetraction::Minimum;
                 }
                 Operation::Parallel(op) => {
                     op.params.rotary.as_mut().unwrap().angular_limits = Some([0., 30.]);
@@ -214,10 +217,24 @@ fn rotary_surface_resolves_height_references_before_planning() {
                 (offset - 1e-8..offset + 0.01).contains(&deepest),
                 "{kind:?}: {deepest}"
             );
-            assert!(result.program.steps().iter().any(|step| matches!(
-                step, Step::Rotary { to, center, tag, .. }
-                    if tag.kind == MoveKind::Retract && (to.z - center.z - 26.).abs() < 1e-8
-            )));
+            assert!(
+                result.program.steps().iter().any(|step| {
+                    let Step::Rotary {
+                        to, center, tag, ..
+                    } = step
+                    else {
+                        return false;
+                    };
+                    let radius = to.z - center.z;
+                    tag.kind == MoveKind::Retract
+                        && if kind == OpKind::Adaptive {
+                            (24. ..26.).contains(&radius)
+                        } else {
+                            (radius - 26.).abs() < 1e-8
+                        }
+                }),
+                "{kind:?}: missing the configured rotary retract"
+            );
             if let Some(previous) = previous_program.replace(result.program.clone()) {
                 assert_ne!(previous, result.program);
             }
@@ -451,6 +468,8 @@ fn adaptive_clearing_creates_runs_posts_and_round_trips() {
             adaptive.params.optimal_load = 2.9;
             adaptive.params.stepdown = 10.0;
             adaptive.params.fine_stepdown = 10.0;
+            adaptive.params.entry = AdaptiveEntry::Straight;
+            adaptive.params.retraction = ScallopRetraction::Minimum;
         }
     });
     assert!(matches!(app.operation(id), Some(Operation::Adaptive(_))));

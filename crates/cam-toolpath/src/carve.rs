@@ -462,6 +462,7 @@ impl CarveStrategy {
                             .unwrap_or_default();
                         let job = crate::clearing::ClearJob {
                             lift_height: cp.lift_height,
+                            reposition_height: None,
                             id: op.id,
                             simplification_tolerance: crate::frontadvance::SIMPLIFY_EPS,
                             radius: r,

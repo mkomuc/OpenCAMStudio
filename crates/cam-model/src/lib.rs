@@ -56,8 +56,8 @@ mod validate;
 
 pub use cam_cldata::Point3;
 pub use document::{
-    AdaptiveContainment, AdaptiveOp, AdaptiveParams, Axis, CarveClearing, CarveOp, ChamferFace,
-    ChamferOp, CircularDistribution, ClearParams, Clearing, Comp, Document, Drawing, DrillGeometry,
+    AdaptiveContainment, AdaptiveEntry, AdaptiveOp, AdaptiveParams, Axis, CarveClearing, CarveOp,
+    ChamferFace, ChamferOp, CircularDistribution, ClearParams, Clearing, Comp, Document, Drawing, DrillGeometry,
     DrillOp, EngraveOp, ExecutionItem, FaceLinking, FaceOp, Hand, Heights, Lead,
     LinearPatternDirection, Operation, OperationPattern, Origin, ParallelOp, PatternDirection,
     PatternKind, PatternOptions, PatternOrder, PatternSpacing, Plunge, PocketOp, ProfileContour,

@@ -1,5 +1,8 @@
 //! Cylindrical wrapping of planar contour and pocket toolpaths.
-use crate::{EntityRef, GeometryBinding, Operation, ResolvedOperationHeights};
+use crate::{
+    AdaptiveEntry, EntityRef, GeometryBinding, Operation, ResolvedOperationHeights,
+    ScallopRetraction,
+};
 pub use cam_cldata::RotaryAxis;
 
 /// Surface toolpaths take their axis and centre from the setup's round blank.
@@ -88,13 +91,27 @@ impl std::fmt::Display for RotaryRoughStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RotaryRoughing {
     pub surface: RotarySurface,
     pub style: RotaryRoughStyle,
+    pub entry: AdaptiveEntry,
+    pub retraction: ScallopRetraction,
     /// Optional innermost cutter-tip radius. Outer radius comes from the blank.
     pub inner_radius: Option<f64>,
+}
+
+impl Default for RotaryRoughing {
+    fn default() -> Self {
+        Self {
+            surface: RotarySurface::default(),
+            style: RotaryRoughStyle::default(),
+            entry: AdaptiveEntry::default(),
+            retraction: ScallopRetraction::Shortest,
+            inner_radius: None,
+        }
+    }
 }
 
 impl Operation {

@@ -428,6 +428,7 @@ impl PocketStrategy {
         // adaptive departures and re-entries still use the configured leads.
         let job = crate::clearing::ClearJob {
             lift_height: op.clear.lift_height,
+            reposition_height: None,
             id: op.id,
             simplification_tolerance: crate::frontadvance::SIMPLIFY_EPS,
             radius: r,

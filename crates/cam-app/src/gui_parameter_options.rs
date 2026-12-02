@@ -36,6 +36,8 @@ impl OptionMenu {
         if ROTARY_SURFACE_OPTIONS
             .iter()
             .any(|spec| spec.name == self.spec.name)
+            || (self.spec.name == RETRACTION.spec.name
+                && matches!(operation, Operation::Adaptive(p) if p.params.rotary.is_some()))
         {
             template.set_rotary_surface(true);
         }
@@ -199,6 +201,14 @@ settings! {
         Operation::Adaptive(p) => p.params.rotary.map(|rotary| rotary.style),
         _ => None,
     }, |style| Message::Rotary(RotaryAction::RoughStyle(style));
+    ROTARY_ROUGH_ENTRY: cam_model::AdaptiveEntry = "rotaryRoughEntry", |op| match op {
+        Operation::Adaptive(p) => p.params.rotary.map(|rotary| rotary.entry),
+        _ => None,
+    }, Message::AdaptiveEntryChanged;
+    ADAPTIVE_ENTRY: cam_model::AdaptiveEntry = "adaptiveEntry", |op| match op {
+        Operation::Adaptive(p) if p.params.rotary.is_none() => Some(p.params.entry),
+        _ => None,
+    }, Message::AdaptiveEntryChanged;
     ROTARY_AXIAL_LIMITS: bool = "rotaryAxialLimits", |op| op.rotary_surface().map(|rotary| rotary.axial_limits.is_some()), |enabled| Message::Rotary(RotaryAction::AxialLimits(enabled));
     ROTARY_ANGULAR_LIMITS: bool = "rotaryAngularLimits", |op| match op {
         Operation::Parallel(p) => p.params.rotary.filter(|rotary| rotary.style != cam_model::RotaryFinishStyle::Spiral).map(|rotary| rotary.angular_limits.is_some()),
@@ -313,6 +323,7 @@ settings! {
     RETRACTION: ScallopRetraction = "retractionPolicy", |op| match op {
         Operation::Parallel(p) => Some(p.params.retraction_policy()),
         Operation::Spiral(p) => Some(p.params.retraction),
+        Operation::Adaptive(p) => Some(p.params.retraction_policy()),
         _ => None,
     }, Message::ScallopRetractionChanged;
     ADAPTIVE_CLIMB: bool = "climb", get!(Adaptive(a) => a.params.climb), Message::AdaptiveClimbToggled;
@@ -427,6 +438,7 @@ pub(super) fn depth_toggle(toggle: DepthToggle) -> Setting<bool> {
 const ROTARY_SURFACE_OPTIONS: &[&OptionSpec] = &[
     ROTARY_FINISH_STYLE.spec,
     ROTARY_ROUGH_STYLE.spec,
+    ROTARY_ROUGH_ENTRY.spec,
     ROTARY_AXIAL_LIMITS.spec,
     ROTARY_ANGULAR_LIMITS.spec,
 ];
@@ -467,6 +479,9 @@ impl App {
 
     pub(super) fn seed_user_rotary_surface_options(&mut self) {
         self.seed_user_options(ROTARY_SURFACE_OPTIONS);
+        if matches!(self.parameter_operation(), Some(Operation::Adaptive(_))) {
+            self.seed_user_options(&[RETRACTION.spec]);
+        }
     }
 
     fn seed_user_options(&mut self, options: &[&OptionSpec]) {
@@ -532,6 +547,7 @@ impl App {
             (Message::Rotary(RotaryAction::FinishStyle(_) | RotaryAction::RoughStyle(_)), op) => {
                 op.rotary_surface().is_some()
             }
+            (Message::AdaptiveEntryChanged(_), op) => matches!(op, Operation::Adaptive(_)),
             (Message::Rotary(RotaryAction::AxialLimits(_)), op) => op.rotary_surface().is_some(),
             (Message::Rotary(RotaryAction::AngularLimits(_)), op) => {
                 (ROTARY_ANGULAR_LIMITS.spec.read)(op).is_some()
@@ -597,6 +613,52 @@ mod tests {
     use super::*;
     use crate::config::tests::Scratch;
     use parameter_defaults::Action;
+
+    #[test]
+    fn adaptive_linking_controls_keep_planar_and_rotary_choices() {
+        use cam_model::AdaptiveEntry::{Helical, Straight};
+        let (mut app, _) = App::new();
+        app.controller = AppController::new(crate::default_machine());
+        app.settings.parameter_defaults.clear();
+        app.cad_pending_kind = Some(OpKind::Adaptive);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
+        let _ = app.update(Message::AdaptiveEntryChanged(Straight));
+        let _ = app.update(Message::ScallopRetractionChanged(
+            ScallopRetraction::Minimum,
+        ));
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ADAPTIVE_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+        let _ = app.operation_linking_controls(operation, false);
+
+        app.rotary_action(RotaryAction::Surface);
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ROTARY_ROUGH_ENTRY.spec.read)(operation),
+            Some(encode(&Helical))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Shortest))
+        );
+
+        app.rotary_action(RotaryAction::Enable(false));
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ADAPTIVE_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+    }
 
     #[test]
     fn rotary_styles_and_limit_toggles_share_option_defaults() {
@@ -666,6 +728,7 @@ mod tests {
         app.rotary_action(RotaryAction::FinishStyle(Spiral));
         assert!(!app.option_default_allowed(&Message::Rotary(RotaryAction::AngularLimits(true))));
 
+        use cam_model::AdaptiveEntry::{Helical, Straight};
         use cam_model::RotaryRoughStyle::{Offset, OffsetAndSpiral};
         app.cad_pending_kind = Some(OpKind::Adaptive);
         app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
@@ -682,6 +745,16 @@ mod tests {
                 OffsetAndSpiral.to_string(),
                 &[Offset, OffsetAndSpiral],
             ),
+            ROTARY_ROUGH_ENTRY.selection(&Straight, Straight.to_string(), &[Helical, Straight]),
+            RETRACTION.selection(
+                &ScallopRetraction::Minimum,
+                ScallopRetraction::Minimum.to_string(),
+                &[
+                    ScallopRetraction::Full,
+                    ScallopRetraction::Minimum,
+                    ScallopRetraction::Shortest,
+                ],
+            ),
         ] {
             app.save_option_default(&menu, |app, settings| {
                 app.save_preferences_to(settings, &path)
@@ -696,6 +769,17 @@ mod tests {
             (ROTARY_ROUGH_STYLE.spec.read)(operation),
             Some(encode(&OffsetAndSpiral))
         );
+        assert_eq!(
+            (ROTARY_ROUGH_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+        let reopened: Operation =
+            serde_json::from_str(&serde_json::to_string(operation).unwrap()).unwrap();
+        assert_eq!(&reopened, operation);
     }
 
     #[test]

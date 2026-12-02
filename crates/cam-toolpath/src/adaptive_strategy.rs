@@ -2,7 +2,9 @@
 use cam_cldata::Program;
 use cam_geo::{difference, offset, Contour, JoinStyle, Point, Polygon};
 use cam_geometry3d::AdaptiveGeometry;
-use cam_model::{AdaptiveOp, Clearing, Lead, Plunge, StockToLeave};
+use cam_model::{
+    AdaptiveEntry, AdaptiveOp, Clearing, Lead, Plunge, ScallopRetraction, StockToLeave,
+};
 
 use crate::{
     clearing::ClearResult, rings::RingsError, CancelToken, Diagnostic, JobEnv, Strategy,
@@ -18,13 +20,27 @@ pub struct AdaptiveStrategy {
 
 impl AdaptiveStrategy {
     /// Invalidate persisted paths when machining domain, linking or safety rules change.
-    pub const DOMAIN_REVISION: u32 = 11;
+    pub const DOMAIN_REVISION: u32 = 12;
 
     pub fn new(op: AdaptiveOp, stock_to_leave: StockToLeave, geometry: AdaptiveGeometry) -> Self {
         Self {
             op,
             stock_to_leave,
             geometry,
+        }
+    }
+
+    fn reposition_height(&self, env: &JobEnv) -> Option<f64> {
+        let heights = env.heights;
+        match self.op.params.retraction {
+            ScallopRetraction::Full => Some(heights.clearance),
+            ScallopRetraction::Minimum => Some(
+                (heights.top_of_stock.max(self.geometry.model_top)
+                    + self.op.params.lift_height.max(crate::emit::FLOOR_CLEARANCE))
+                .max(heights.retract)
+                .min(heights.clearance),
+            ),
+            ScallopRetraction::Shortest => None,
         }
     }
 }
@@ -155,6 +171,14 @@ impl AdaptiveStrategy {
                 self.geometry.model_top
             );
         }
+        if op.params.retraction != ScallopRetraction::Shortest
+            && env.heights.clearance <= env.heights.top_of_stock
+        {
+            fail!(
+                "operation {}: clearance must be above the stock for full or minimum retraction",
+                op.id
+            );
+        }
         let z_bottom = self
             .geometry
             .layers
@@ -247,6 +271,7 @@ impl AdaptiveStrategy {
             + allowance
             + (self.geometry.error_bound - crate::emit::ARCFIT_TOL).max(0.0);
         let mut program = Program::new();
+        let certified_travel_height = self.reposition_height(env).unwrap_or(env.heights.clearance);
         let mut cleared_levels = 0usize;
         let mut previous_z: Option<f64> = None;
         let mut cleared_slice = Vec::new();
@@ -440,7 +465,7 @@ impl AdaptiveStrategy {
                     &layer.protected,
                     emitted_radius,
                     layer.z,
-                    env.heights.clearance,
+                    certified_travel_height,
                     cancel,
                 ) {
                     Ok(()) => {}
@@ -530,38 +555,43 @@ impl AdaptiveStrategy {
                 Lead::None
             }
         };
-        let job =
-            crate::clearing::ClearJob {
-                lift_height: op.params.lift_height,
-                id: op.id,
-                simplification_tolerance: op.params.simplification_tolerance(),
-                radius,
-                finish: 0.0,
-                first: radius,
-                spacing,
-                clearing: Clearing {
-                    engagement: op.params.optimal_load,
-                    climb: op.params.climb,
-                },
-                spindle: env.spindle,
-                plunge: Plunge::helix_from_pitch(
+        let plunge =
+            match op.params.entry {
+                AdaptiveEntry::Helical => Plunge::helix_from_pitch(
                     (radius * 0.5).max(0.1),
                     fine_pitch,
                     Some(op.params.ramp_clearance.unwrap_or_else(|| {
                         Plunge::default_ramp_clearance(op.params.stepdown, 0.0)
                     })),
                 ),
-                feed: op.params.feed,
-                plunge_feed: op.params.plunge_feed,
-                entry_feeds: op.entry_feeds,
-                lead_overlap: 0.0,
-                lead_in: arc(op.params.lead_in_radius),
-                lead_out: arc(op.params.lead_out_radius),
-                start: op.params.start,
-                end: op.params.end,
-                guard: &guard,
-                helix: None,
+                AdaptiveEntry::Straight => Plunge::Straight,
             };
+        let job = crate::clearing::ClearJob {
+            lift_height: op.params.lift_height,
+            reposition_height: self.reposition_height(env),
+            id: op.id,
+            simplification_tolerance: op.params.simplification_tolerance(),
+            radius,
+            finish: 0.0,
+            first: radius,
+            spacing,
+            clearing: Clearing {
+                engagement: op.params.optimal_load,
+                climb: op.params.climb,
+            },
+            spindle: env.spindle,
+            plunge,
+            feed: op.params.feed,
+            plunge_feed: op.params.plunge_feed,
+            entry_feeds: op.entry_feeds,
+            lead_overlap: 0.0,
+            lead_in: arc(op.params.lead_in_radius),
+            lead_out: arc(op.params.lead_out_radius),
+            start: op.params.start,
+            end: op.params.end,
+            guard: &guard,
+            helix: None,
+        };
         job.plunge
             .validate_ramp_clearance()
             .map_err(RingsError::Limit)?;
@@ -579,7 +609,7 @@ impl AdaptiveStrategy {
                     protected,
                     safety_radius,
                     z,
-                    env.heights.clearance,
+                    job.reposition_height.unwrap_or(env.heights.clearance),
                     cancel,
                 )
                 .is_ok()
@@ -705,6 +735,47 @@ mod tests {
         });
         assert!(result.cancelled);
         assert_eq!(regions, 1);
+    }
+
+    #[test]
+    fn straight_adaptive_entry_uses_plunge_feed_at_fixed_xy() {
+        let (mut strategy, tool) = fixture();
+        strategy.geometry.layers.truncate(1);
+        strategy.geometry.layers[0].protected.clear();
+        strategy.op.params.climb = false;
+        let env = JobEnv {
+            heights: Heights::new(15., 12., 10.),
+            tools: std::slice::from_ref(&tool),
+            stock: Some(([0., 0.], [30., 30.])),
+            spindle: SpindleDir::Cw,
+        };
+        let cancel = CancelToken::new();
+        let helical = strategy.compute(&env, &cancel);
+        assert!(!helical.has_errors(), "{:?}", helical.diagnostics);
+        assert!(helical.program.steps().iter().any(|step| {
+            matches!(step, Step::Arc { tag, .. } if tag.kind == cam_cldata::MoveKind::Plunge)
+        }));
+
+        strategy.op.params.entry = AdaptiveEntry::Straight;
+        let straight = strategy.compute(&env, &cancel);
+        assert!(!straight.has_errors(), "{:?}", straight.diagnostics);
+        let entry =
+            straight
+                .program
+                .steps()
+                .windows(2)
+                .find_map(|pair| match (&pair[0], &pair[1]) {
+                    (Step::Rapid { to: start, .. }, Step::Linear { to, feed, tag })
+                        if tag.kind == cam_cldata::MoveKind::Plunge =>
+                    {
+                        Some((start, to, feed))
+                    }
+                    _ => None,
+                });
+        let (start, end, feed) = entry.expect("vertical feed entry");
+        assert_eq!((start.x, start.y), (end.x, end.y));
+        assert!(end.z < start.z);
+        assert_eq!(*feed, strategy.op.params.plunge_feed);
     }
 
     #[test]

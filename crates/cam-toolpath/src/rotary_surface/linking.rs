@@ -2,7 +2,8 @@ use super::{count, interpolate, Output, Surface, MIN_RADIUS};
 use cam_cldata::MoveKind;
 use cam_geo::Point;
 use cam_model::{
-    AdaptiveParams, EntryFeeds, Lead, ParallelParams, ParallelTransition, Plunge, ScallopRetraction,
+    AdaptiveEntry, AdaptiveParams, EntryFeeds, Lead, ParallelParams, ParallelTransition, Plunge,
+    ScallopRetraction,
 };
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -18,6 +19,9 @@ const ANGLE_STEP: f64 = 3. * std::f64::consts::PI / 180.;
 impl Linking {
     pub(super) fn adaptive(params: AdaptiveParams, feeds: EntryFeeds) -> Result<Self, String> {
         feeds.validate()?;
+        if params.rotary.is_none() {
+            return Err("Rotary roughing settings are missing".into());
+        }
         if [
             params.lift_height,
             params.lead_in_radius,
@@ -76,7 +80,7 @@ impl Output {
             }
             Linking::Parallel(params) => {
                 if !self.parallel_link(surface, axial, start, next, params)? {
-                    self.approach(start, start[2])?;
+                    self.approach(start, start[2], None)?;
                     self.move_to(start, Some(self.plunge), MoveKind::Plunge)?;
                 }
             }
@@ -91,7 +95,15 @@ impl Output {
     /// At fixed angle and axial position, descending to the air envelope
     /// clears the entire cutter. Every rapid that changes position stays at
     /// the rotary retract plane or above.
-    fn approach(&mut self, to: Pose, entry_z: f64) -> Result<(), String> {
+    fn approach(
+        &mut self,
+        to: Pose,
+        entry_z: f64,
+        local_height: Option<f64>,
+    ) -> Result<(), String> {
+        if let Some((from, z)) = self.previous.zip(local_height) {
+            return self.raised_traverse(from, to, z);
+        }
         let travel = if let Some([u, angle, _]) = self.previous {
             self.move_to([u, angle, self.retract], None, MoveKind::Retract)?;
             self.retract
@@ -103,6 +115,16 @@ impl Output {
         self.move_to(
             [u, angle, entry_z.max(self.air).min(travel)],
             None,
+            MoveKind::Link,
+        )
+    }
+
+    fn raised_traverse(&mut self, from: Pose, to: Pose, z: f64) -> Result<(), String> {
+        let [u, angle, _] = from;
+        self.move_to([u, angle, z], None, MoveKind::Retract)?;
+        self.follow(
+            &[[u, angle, z], [to[0], to[1], z]],
+            self.feed,
             MoveKind::Link,
         )
     }
@@ -120,8 +142,7 @@ impl Output {
         };
         let policy = params.retraction_policy();
         let radius = from[2].max(to[2]).hypot(self.offset);
-        let span = (to[0] - from[0]).hypot((to[1] - from[1]) * radius);
-        if span > 8. * surface.cutter_diameter {
+        if !surface.nearby(from, to) {
             return Ok(false);
         }
         let transition = if params.scallop {
@@ -193,13 +214,7 @@ impl Output {
         if z >= self.retract {
             return Ok(false);
         }
-        let [u, angle, _] = from;
-        self.move_to([u, angle, z], None, MoveKind::Retract)?;
-        self.follow(
-            &[[u, angle, z], [to[0], to[1], z]],
-            self.feed,
-            MoveKind::Link,
-        )?;
+        self.raised_traverse(from, to, z)?;
         self.move_to(to, Some(self.plunge), MoveKind::Plunge)?;
         Ok(true)
     }
@@ -212,35 +227,85 @@ impl Output {
         params: AdaptiveParams,
         feeds: EntryFeeds,
     ) -> Result<(), String> {
-        if let Some(from) = self.previous {
-            // A stay-down entry can reuse the position already opened by the
-            // previous pass. Any other location may still contain stock.
-            if (from[0] - start[0]).abs() < 1e-10 && (from[1] - start[1]).abs() < 1e-10 {
-                let z = (from[2].max(start[2]) + params.lift_height).min(self.retract);
-                self.move_to([from[0], from[1], z], None, MoveKind::Retract)?;
-                return self.move_to(start, Some(self.plunge), MoveKind::Plunge);
-            }
-            self.adaptive_exit(surface, axial, params, feeds)?;
+        let rotary = params.rotary.unwrap();
+        if rotary.retraction == ScallopRetraction::Shortest
+            && self.reuse_cleared_link(surface, axial, start, params.lift_height)?
+        {
+            return Ok(());
         }
+        self.adaptive_exit(surface, axial, params, feeds)?;
         let lead = self.adaptive_lead(surface, axial, start, next, params.lead_in_radius, true);
         let entry = lead.first().copied().unwrap_or(start);
-        let approach_z = entry[2]
-            + params
+        let helical = rotary.entry == AdaptiveEntry::Helical;
+        let ramp_clearance = if helical {
+            params
                 .ramp_clearance
-                .unwrap_or_else(|| Plunge::default_ramp_clearance(params.stepdown, 0.));
-        let ramp_top = self.air.max(approach_z).min(if self.previous.is_some() {
-            self.retract
+                .unwrap_or_else(|| Plunge::default_ramp_clearance(params.stepdown, 0.))
         } else {
-            self.clearance
+            0.
+        };
+        let approach_z = entry[2] + ramp_clearance;
+        // A lower transfer follows a checked feed path over the raw blank.
+        // The feed keeps its axial and rotary movements synchronized.
+        let local_height = self
+            .previous
+            .filter(|&from| {
+                rotary.retraction != ScallopRetraction::Full && surface.nearby(from, entry)
+            })
+            .map(|from| (surface.travel_floor(from, entry) + params.lift_height).max(approach_z))
+            .filter(|&z| z < self.retract);
+        let ramp_top = local_height.unwrap_or_else(|| {
+            self.air.max(approach_z).min(if self.previous.is_some() {
+                self.retract
+            } else {
+                self.clearance
+            })
         });
-        if let Some(helix) = helix(surface, axial, entry, ramp_top, params) {
-            self.approach(helix[0], ramp_top)?;
+        self.approach(entry, approach_z, local_height)?;
+        if let Some(helix) = helical
+            .then(|| helix(surface, axial, entry, ramp_top, params))
+            .flatten()
+        {
             self.follow(&helix, feeds.ramp(self.feed), MoveKind::LeadIn)?;
         } else {
-            self.approach(entry, approach_z)?;
             self.move_to(entry, Some(self.plunge), MoveKind::Plunge)?;
         }
         self.follow(&lead, feeds.lead_in(self.feed), MoveKind::LeadIn)
+    }
+
+    fn reuse_cleared_link(
+        &mut self,
+        surface: &Surface,
+        axial: [f64; 2],
+        to: Pose,
+        lift: f64,
+    ) -> Result<bool, String> {
+        let Some(from) = self.previous else {
+            return Ok(false);
+        };
+        let delta = [to[0] - from[0], to[1] - from[1]];
+        let z = (from[2].max(to[2]) + lift).min(self.retract);
+        if delta.iter().all(|v| v.abs() < 1e-10) {
+            self.move_to([from[0], from[1], z], None, MoveKind::Retract)?;
+        } else {
+            // Retrace the end of the last cut at or above the height it opened.
+            // A model-only check would allow links through uncut roughing stock.
+            let Some(tail) = self.outgoing.filter(|tail| tail[2] == from[2]) else {
+                return Ok(false);
+            };
+            let span = [tail[0] - from[0], tail[1] - from[1]];
+            let axis = usize::from(span[1].abs() > span[0].abs());
+            let t = delta[axis] / span[axis];
+            if !(0. ..=1.).contains(&t)
+                || (delta[1 - axis] - t * span[1 - axis]).abs() > 1e-10
+                || !surface.certifies(&[[from[0], from[1], z], [to[0], to[1], z]], axial)
+            {
+                return Ok(false);
+            }
+            self.raised_traverse(from, to, z)?;
+        }
+        self.move_to(to, Some(self.plunge), MoveKind::Plunge)?;
+        Ok(true)
     }
 
     fn adaptive_exit(
@@ -323,6 +388,11 @@ impl Output {
 }
 
 impl Surface<'_> {
+    fn nearby(&self, from: Pose, to: Pose) -> bool {
+        let radius = from[2].max(to[2]).hypot(self.offset);
+        (to[0] - from[0]).hypot((to[1] - from[1]) * radius) <= 8. * self.cutter_diameter
+    }
+
     fn certifies(&self, path: &[Pose], [a, b]: [f64; 2]) -> bool {
         path.iter().all(|p| (a.min(b)..=a.max(b)).contains(&p[0]))
             && path
