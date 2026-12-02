@@ -1328,6 +1328,7 @@ mod tests {
     #[test]
     fn all_selection_icons_are_valid_svgs() {
         for svg in [
+            include_str!("../assets/icons/profile-selection/body.svg"),
             include_str!("../assets/icons/profile-selection/face.svg"),
             include_str!("../assets/icons/profile-selection/chain.svg"),
             include_str!("../assets/icons/profile-selection/silhouette.svg"),
