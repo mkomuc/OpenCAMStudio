@@ -620,12 +620,15 @@ impl AppController {
         let full = self.remember_full_verification(setup_id, &outcome, submitted);
         let outcome = Arc::new(outcome);
         #[cfg(feature = "gui")]
-        if outcome.completion == JobCompletion::Complete && outcome.stamp.is_some() {
+        if let Some(stamp) = outcome
+            .stamp
+            .as_ref()
+            .filter(|_| outcome.completion == JobCompletion::Complete)
+        {
             if full {
                 self.verified_setups.insert(setup_id, outcome.clone());
             } else {
                 const RECENT_SCOPES: usize = 8;
-                let stamp = outcome.stamp.as_ref().unwrap();
                 self.verified_scopes.retain(|old| {
                     old.stamp.as_ref().map(|s| &s.input_fingerprint)
                         != Some(&stamp.input_fingerprint)

@@ -66,12 +66,12 @@ impl OperationTab {
 pub(super) fn field_tab(field: Field) -> OperationTab {
     match field {
         Field::Wrap(_) => OperationTab::MultiAxis,
-        Field::RotarySurface(number) => match number {
+        Field::RotarySurface(
             rotary_view::SurfaceNumber::Offset
             | rotary_view::SurfaceNumber::Front
-            | rotary_view::SurfaceNumber::Back => OperationTab::MultiAxis,
-            _ => OperationTab::Passes,
-        },
+            | rotary_view::SurfaceNumber::Back,
+        ) => OperationTab::MultiAxis,
+        Field::RotarySurface(_) => OperationTab::Passes,
         Field::SpindleRpm
         | Field::CuttingSpeed
         | Field::FeedPerTooth
