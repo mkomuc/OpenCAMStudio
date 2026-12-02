@@ -685,23 +685,10 @@ impl App {
             ));
         }
         if tab == OperationTab::Heights {
-            if op.rotary_surface().is_some() {
-                list = list.push(text("Clearance is measured above the rotating stock and fixtures. Set front and back limits in Multi-axis.").size(12));
-            } else {
-                list = list.push(self.reference_height_controls(id));
-            }
+            list = list.push(self.reference_height_controls(id));
         }
         if tab == OperationTab::Linking {
-            if op.rotary_surface().is_some() {
-                list = list.push(
-                    text(
-                        "Separate passes retract to rotary clearance and enter at the plunge feed.",
-                    )
-                    .size(12),
-                );
-            } else {
-                list = list.push(self.operation_linking_controls(op, linked.is_some()));
-            }
+            list = list.push(self.operation_linking_controls(op, linked.is_some()));
         }
         if let (OperationTab::Passes, Operation::Drill(drill)) = (tab, op) {
             list = list.push(self.drill_cycle_controls(drill));

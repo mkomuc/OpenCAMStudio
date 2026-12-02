@@ -17672,6 +17672,41 @@ mod multi_setup_draft_tests {
     }
 
     #[test]
+    fn rotary_surface_uses_the_indexed_height_and_linking_fields() {
+        for kind in [OpKind::Adaptive, OpKind::Parallel] {
+            let mut app = blank_app();
+            let operation = app.controller.operation_template(kind, 1);
+            let id = operation.id();
+            app.controller.add_operation(operation);
+            app.begin_operation_draft(id);
+            app.rotary_action(rotary_view::Action::Indexed(true));
+            let linking_fields = |app: &App| {
+                app.inspector_fields()
+                    .into_iter()
+                    .filter(|field| operation_tabs::field_tab(*field) == OperationTab::Linking)
+                    .collect::<Vec<_>>()
+            };
+            let fields = linking_fields(&app);
+            let field = if kind == OpKind::Adaptive {
+                Field::LeadInSize
+            } else {
+                Field::ScallopSafeDistance
+            };
+            assert!(fields.contains(&field));
+            send(&mut app, Message::FieldChanged(field, "1.25".into()));
+            let heights = app.height_draft.clone();
+            app.rotary_action(rotary_view::Action::Surface);
+            assert_eq!(linking_fields(&app), fields);
+            assert_eq!(app.fields[&field], "1.25");
+            assert_eq!(app.height_draft, heights);
+            for tab in [OperationTab::Heights, OperationTab::Linking] {
+                app.operation_tab = tab;
+                let _view = app.operation_inspector(id);
+            }
+        }
+    }
+
+    #[test]
     fn rotary_wrap_creation_requires_real_boundaries_and_rejects_invalid_offset() {
         let (mut app, _) = stock_profile_app();
         send(&mut app, Message::Rotary(rotary_view::Action::Enable(true)));

@@ -97,6 +97,10 @@ pub(super) struct Cutter {
 }
 
 impl Cutter {
+    pub(super) fn reach(&self) -> f64 {
+        self.radius
+    }
+
     pub(super) fn new(tool: &Tool, allowance: StockToLeave) -> Result<Self, String> {
         let r = tool.radius();
         let flute = tool.flute_len();

@@ -1,14 +1,16 @@
 //! Model-driven fourth-axis machining. Toolpaths use axial millimetres and
 //! absolute rotary radians internally, then emit the common rotary CL-data.
 mod contact;
+mod linking;
 mod roughing;
 
 use self::contact::{Contact, Cutter};
+use self::linking::Linking;
 use crate::{CancelToken, Diagnostic, JobEnv, StrategyResult};
 use cam_cldata::{MoveKind, Point3, Program, Step, Tag};
 use cam_model::{
-    Document, GeometryState, Operation, RotaryAxis, RotaryFinishStyle, RotaryFinishing,
-    StockToLeave,
+    CuttingHeights, Document, GeometryState, Operation, RotaryAxis, RotaryFinishStyle,
+    RotaryFinishing, StockToLeave,
 };
 use rayon::prelude::*;
 use std::f64::consts::TAU;
@@ -16,7 +18,7 @@ use std::f64::consts::TAU;
 const MOTION_BUDGET: usize = 2_000_000;
 const PASS_BUDGET: usize = 10_000;
 const MIN_RADIUS: f64 = 0.02;
-pub const ROTARY_SURFACE_REVISION: u32 = 1;
+pub const ROTARY_SURFACE_REVISION: u32 = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Blank {
@@ -24,7 +26,7 @@ pub(super) struct Blank {
     pub center: [f64; 3],
     radius: f64,
     axial: [f64; 2],
-    clearance_radius: f64,
+    fixture_radius: f64,
     clearance_gap: f64,
 }
 
@@ -86,12 +88,11 @@ impl Blank {
             );
         }
         let across = 1 - axial_i;
-        let mut clearance_radius = radius;
+        let mut fixture_radius: f64 = 0.;
         for fixture in setup.fixture_envelopes(&doc.geometry)? {
             for v in [fixture.min[across], fixture.max[across]] {
                 for z in [fixture.min[2], fixture.max[2]] {
-                    clearance_radius =
-                        clearance_radius.max((v - center[across]).hypot(z - center[2]));
+                    fixture_radius = fixture_radius.max((v - center[across]).hypot(z - center[2]));
                 }
             }
         }
@@ -100,7 +101,7 @@ impl Blank {
             center,
             radius,
             axial,
-            clearance_radius,
+            fixture_radius,
             clearance_gap,
         })
     }
@@ -148,6 +149,7 @@ pub(super) fn compute(
     allowance: StockToLeave,
     geometry: &GeometryState,
     blank: &Result<Blank, String>,
+    cutting: Option<CuttingHeights>,
 ) -> StrategyResult {
     let program = (|| -> Result<Program, String> {
         let blank = *blank.as_ref().map_err(Clone::clone)?;
@@ -201,13 +203,33 @@ pub(super) fn compute(
         } else {
             None
         };
-        let clearance = ((blank.clearance_radius.max(contact.max_radius + mesh_error)
-            + blank.clearance_gap.max(0.1))
-        .max(env.heights.clearance - blank.center[2]))
-        .max(MIN_RADIUS);
-        let (feed, plunge) = match operation {
-            Operation::Adaptive(op) => (op.params.feed, op.params.plunge_feed),
-            Operation::Parallel(op) => (op.params.feed, op.params.plunge_feed),
+        let air = blank
+            .radius
+            .max(blank.fixture_radius)
+            .max(contact.max_radius + mesh_error)
+            + 0.1;
+        let (clearance, retract) = if cutting.is_some() {
+            let retract = (env.heights.retract - blank.center[2]).max(air);
+            (
+                (env.heights.clearance - blank.center[2]).max(retract),
+                retract,
+            )
+        } else {
+            let clearance = (air + (blank.clearance_gap - 0.1).max(0.))
+                .max(env.heights.clearance - blank.center[2]);
+            (clearance, clearance)
+        };
+        let (feed, plunge, linking) = match operation {
+            Operation::Adaptive(op) => (
+                op.params.feed,
+                op.params.plunge_feed,
+                Linking::adaptive(op.params, op.entry_feeds)?,
+            ),
+            Operation::Parallel(op) => (
+                op.params.feed,
+                op.params.plunge_feed,
+                Linking::parallel(op.params)?,
+            ),
             _ => return Err("This operation does not support rotary surfaces".into()),
         };
         if [feed, plunge, clearance]
@@ -223,11 +245,15 @@ pub(super) fn compute(
             blank,
             offset,
             clearance,
+            retract,
+            air,
             feed,
             plunge,
             id: operation.id(),
             program: Program::new(),
             previous: None,
+            outgoing: None,
+            linking,
         };
         let surface = Surface {
             contact,
@@ -237,6 +263,10 @@ pub(super) fn compute(
             blank,
             offset,
             cancel,
+            cutting: cutting.map(|h| CuttingHeights {
+                top: h.top - blank.center[2],
+                bottom: h.bottom - blank.center[2],
+            }),
         };
         match operation {
             Operation::Adaptive(op) => {
@@ -295,9 +325,17 @@ struct Surface<'a> {
     blank: Blank,
     offset: f64,
     cancel: &'a CancelToken,
+    cutting: Option<CuttingHeights>,
 }
 
 impl Surface<'_> {
+    fn preferred_angle(&self, xy: [f64; 2], z: f64) -> f64 {
+        let transverse = usize::from(!axis_is_b(self.blank.axis));
+        let across = xy[transverse] - self.blank.center[transverse];
+        let angle = (across / z.hypot(self.offset)).clamp(-1., 1.).asin() - self.offset.atan2(z);
+        self.blank.contact_point([0., angle])[1]
+    }
+
     fn height(&self, sample: [f64; 2], half_axial: f64, half_angle: f64) -> Option<f64> {
         self.contact.height(
             &self.cutter,
@@ -325,6 +363,15 @@ impl Surface<'_> {
                 return None;
             }
         }
+        let height = self
+            .cutting
+            .map_or(height, |limits| height.max(limits.bottom));
+        if self
+            .cutting
+            .is_some_and(|limits| height > limits.top + tolerance)
+        {
+            return None;
+        }
         Some(height)
     }
 }
@@ -333,11 +380,15 @@ struct Output {
     blank: Blank,
     offset: f64,
     clearance: f64,
+    retract: f64,
+    air: f64,
     feed: f64,
     plunge: f64,
     id: u32,
     program: Program,
     previous: Option<[f64; 3]>,
+    outgoing: Option<[f64; 3]>,
+    linking: Linking,
 }
 
 impl Output {
@@ -371,26 +422,6 @@ impl Output {
         });
         self.previous = Some(to);
         Ok(())
-    }
-
-    /// The caller certifies every cutting segment. Repositioning always clears
-    /// the complete rotating stock/fixture enclosure before the angle changes.
-    fn path(&mut self, points: &[[f64; 3]]) -> Result<(), String> {
-        if points.len() < 2 {
-            return Ok(());
-        }
-        let [u, start, z] = points[0];
-        let shift = self
-            .previous
-            .map_or(0., |p| ((p[1] - start) / TAU).round() * TAU);
-        let start = start + shift;
-        self.move_to([u, start, self.clearance], None, MoveKind::Traverse)?;
-        self.move_to([u, start, z], Some(self.plunge), MoveKind::Plunge)?;
-        for &[u, angle, z] in &points[1..] {
-            self.move_to([u, angle + shift, z], Some(self.feed), MoveKind::Cutting)?;
-        }
-        let [u, angle, _] = self.previous.unwrap();
-        self.move_to([u, angle, self.clearance], None, MoveKind::Retract)
     }
 }
 
@@ -437,18 +468,25 @@ fn finish(
     if style == RotaryFinishStyle::Spiral && angular_limits.is_some() {
         return Err("Spiral requires a full turn".into());
     }
+    let phase = params
+        .scallop_start
+        .filter(|_| params.scallop && angular_limits.is_none())
+        .map_or(0., |xy| surface.preferred_angle(xy, surface.blank.radius));
     let angles = angular_limits.unwrap_or([0., 360.]);
     RotaryFinishing::validate_angular_limits(angles)?;
     let [start, end] = angles;
     let span = end - start;
-    let start = start.to_radians();
+    let start = start.to_radians() + phase;
     let end = start + span.to_radians();
     let tolerance = params.tolerance;
     if !tolerance.is_finite() || tolerance <= 0. {
         return Err("Rotary finishing tolerance must be positive".into());
     }
     let paths = match style {
-        RotaryFinishStyle::Spiral => vec![spiral(axial, params.stepover)?],
+        RotaryFinishStyle::Spiral => vec![spiral(axial, params.stepover)?
+            .into_iter()
+            .map(|[u, angle]| [u, angle + phase])
+            .collect()],
         RotaryFinishStyle::Line => {
             if angular_stepover > 360. {
                 return Err("Rotary Line stepover cannot exceed 360 degrees".into());
@@ -494,11 +532,11 @@ fn finish(
             .collect();
         for result in results {
             for path in result? {
-                output.path(&compact_finish(&path, tolerance))?;
+                output.path(surface, &compact_finish(&path, tolerance), axial)?;
             }
         }
     }
-    Ok(())
+    output.finish_path(surface, axial)
 }
 
 /// Join certified blocks when the replacement chord stays above the original
@@ -605,7 +643,12 @@ fn fit_segment(
             .height(mid, half_axial, half_angle)
             .map(|upper| (za.min(zb).min(zm), upper.max(za).max(zb)))
     });
-    let accepted = bounds.filter(|(lower, upper)| upper - lower <= tolerance || depth >= 10);
+    let accepted = bounds.filter(|(lower, upper)| {
+        (upper - lower <= tolerance || depth >= 10)
+            && surface
+                .cutting
+                .is_none_or(|limits| *upper <= limits.top + tolerance)
+    });
     if let Some((_, z)) = accepted {
         if let Some(last) = points.last_mut() {
             last[2] = last[2].max(z);
@@ -646,7 +689,8 @@ fn fit_segment(
 mod tests {
     use super::*;
     use cam_model::{
-        AdaptiveParams, ParallelParams, RotaryRoughStyle, RotaryRoughing, Tool, ToolKind,
+        AdaptiveParams, ParallelParams, ParallelTransition, RotaryRoughStyle, RotaryRoughing,
+        ScallopRetraction, Tool, ToolKind,
     };
 
     fn test_case(cancel: &CancelToken) -> (Surface<'_>, Output) {
@@ -670,7 +714,7 @@ mod tests {
             center: [2., 0., 1.],
             radius: 7.,
             axial: [-5., 5.],
-            clearance_radius: 7.,
+            fixture_radius: 0.,
             clearance_gap: 2.,
         };
         let tool = Tool {
@@ -687,16 +731,26 @@ mod tests {
             blank,
             offset: 0.,
             cancel,
+            cutting: None,
         };
         let output = Output {
             blank,
             offset: 0.,
             clearance: 9.,
+            retract: 8.,
+            air: 7.1,
             feed: 200.,
             plunge: 80.,
             id: 8,
             program: Program::new(),
             previous: None,
+            outgoing: None,
+            linking: Linking::parallel(ParallelParams {
+                retraction: ScallopRetraction::Full,
+                transition: ParallelTransition::NoContact,
+                ..Default::default()
+            })
+            .unwrap(),
         };
         (surface, output)
     }
@@ -798,6 +852,7 @@ mod tests {
                 optimal_load: 0.75,
                 ..Default::default()
             };
+            output.linking = Linking::adaptive(params, Default::default()).unwrap();
             roughing::passes(&surface, &mut output, params, [-5., 5.], false).unwrap();
             assert!(assert_swept_clear(&surface, &output.program) > 100);
             let mut levels = Vec::<f64>::new();
@@ -819,6 +874,110 @@ mod tests {
             assert!(levels
                 .windows(2)
                 .all(|p| p[0] > p[1] && p[0] - p[1] <= 0.75 + 1e-8));
+        }
+    }
+
+    #[test]
+    fn configured_height_planes_limit_rotary_roughing_and_finishing() {
+        let cancel = CancelToken::new();
+        let (mut surface, mut output) = test_case(&cancel);
+        surface.cutting = Some(CuttingHeights {
+            top: 6.5,
+            bottom: 5.5,
+        });
+        let params = AdaptiveParams {
+            rotary: Some(RotaryRoughing::default()),
+            stepdown: 0.75,
+            optimal_load: 0.75,
+            ..Default::default()
+        };
+        let feeds = cam_model::EntryFeeds {
+            ramp: Some(65.),
+            ..Default::default()
+        };
+        output.linking = Linking::adaptive(params, feeds).unwrap();
+        roughing::passes(&surface, &mut output, params, [-5., 5.], false).unwrap();
+        assert!(output.program.steps().iter().any(|step| matches!(
+            step,
+            Step::Rotary { feed: Some(65.), tag, .. } if tag.kind == MoveKind::LeadIn
+        )));
+        let cutting_range = |output: &Output| {
+            output.program.steps().iter().fold(
+                [f64::INFINITY, f64::NEG_INFINITY],
+                |[min, max], step| match step {
+                    Step::Rotary { to, tag, .. } if tag.kind == MoveKind::Cutting => {
+                        let z = to.z - surface.blank.center[2];
+                        [min.min(z), max.max(z)]
+                    }
+                    _ => [min, max],
+                },
+            )
+        };
+        assert_eq!(cutting_range(&output), [5.5, 5.75]);
+
+        let (_, mut output) = test_case(&cancel);
+        let params = ParallelParams {
+            rotary: Some(RotaryFinishing {
+                angular_stepover: 15.,
+                angular_limits: Some([0., 30.]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        finish(&surface, &mut output, params, [-5., 5.]).unwrap();
+        let [lowest, highest] = cutting_range(&output);
+        assert!(lowest >= 5.5 && highest < 5.6, "{lowest} to {highest}");
+        let safety: Vec<_> = output
+            .program
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                Step::Rotary {
+                    to,
+                    tag,
+                    feed: None,
+                    ..
+                } if matches!(tag.kind, MoveKind::Retract | MoveKind::Traverse) => {
+                    Some(to.z - surface.blank.center[2])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(safety.first(), Some(&9.));
+        assert!(safety.contains(&8.));
+        assert_eq!(safety.last(), Some(&9.));
+    }
+
+    #[test]
+    fn parallel_linking_uses_contact_and_safe_distance_settings() {
+        use ParallelTransition::{NoContact, StraightLine};
+        let cancel = CancelToken::new();
+        for transition in [StraightLine, NoContact] {
+            let (surface, mut output) = test_case(&cancel);
+            output.linking = Linking::parallel(ParallelParams {
+                transition,
+                safe_distance: 0.25,
+                ..Default::default()
+            })
+            .unwrap();
+            let axial = [-5., 5.];
+            output
+                .path(&surface, &[[1., 0., 6.], [2., 0., 6.]], axial)
+                .unwrap();
+            let start = output.program.len();
+            output
+                .path(&surface, &[[2., 0.05, 6.], [1., 0.05, 6.]], axial)
+                .unwrap();
+            let Step::Rotary { to, tag, .. } = &output.program.steps()[start] else {
+                panic!("expected rotary transition");
+            };
+            if transition == StraightLine {
+                assert_eq!(tag.kind, MoveKind::Cutting);
+                assert_eq!(to.z, 7.);
+            } else {
+                assert_eq!(tag.kind, MoveKind::Retract);
+                assert!((to.z - 8.26).abs() < 1e-8, "{to:?}");
+            }
         }
     }
 }

@@ -131,6 +131,100 @@ fn new_app() -> AppController {
     });
     app
 }
+
+#[test]
+#[ignore = "requires OCCT SDK; run explicitly for native qualification"]
+fn rotary_surface_resolves_height_references_before_planning() {
+    use cam_cldata::{MoveKind, Step};
+    use HeightPlaneKind::{Bottom, Clearance, Retract};
+    for kind in [OpKind::Adaptive, OpKind::Parallel] {
+        let mut app = new_app();
+        app.import_cad(fixture("box-mm.step")).unwrap();
+        select_all_models(&mut app);
+        app.edit_origin(|origin| *origin = [0., 20., -5.]);
+        app.edit_stock(|stock| {
+            *stock = Stock::FixedRound {
+                diameter: 48.,
+                inner_diameter: 0.,
+                length: 60.,
+                position: 0.5,
+                tube: false,
+                axis: Some(StockAxis::Origin {
+                    origin_axis: StockOriginAxis::X,
+                }),
+            };
+        });
+        app.set_post_kind(cam_post::PostKind::LinuxCnc);
+        app.set_simulation_accuracy(1.);
+        let geometry = app.geometry_state();
+        let body = reference(geometry, EntityKind::Body, geometry.instances[0].body_id);
+        let id = app.create_cad_operation(kind, vec![body]).unwrap();
+        app.edit_operation(id, |op| {
+            op.set_rotary_surface(true);
+            op.rotary_surface_mut().unwrap().axial_limits = Some([4., 8.]);
+            match op {
+                Operation::Adaptive(op) => {
+                    op.params.stepdown = 1.;
+                    op.params.optimal_load = 1.5;
+                }
+                Operation::Parallel(op) => {
+                    op.params.rotary.as_mut().unwrap().angular_limits = Some([0., 30.]);
+                    op.params.rotary.as_mut().unwrap().angular_stepover = 15.;
+                    op.params.retraction = ScallopRetraction::Full;
+                    op.params.transition = ParallelTransition::NoContact;
+                }
+                _ => unreachable!(),
+            }
+        });
+        let mut previous_program = None;
+        for offset in if kind == OpKind::Adaptive {
+            [22., 22.5]
+        } else {
+            [16., 17.]
+        } {
+            app.edit_setup(|setup| {
+                let settings = setup.height_settings.get_mut(&id).unwrap();
+                *settings.definition_mut(Retract) =
+                    HeightDefinition::new(HeightReference::StockTop, 2.);
+                *settings.definition_mut(Clearance) =
+                    HeightDefinition::new(HeightReference::Plane(Retract), 4.);
+                *settings.definition_mut(Bottom) =
+                    HeightDefinition::new(HeightReference::Origin, offset);
+            });
+            let result = app.run(&CancelToken::new());
+            assert_eq!(
+                result.completion,
+                JobCompletion::Complete,
+                "{:?}",
+                result.diagnostics
+            );
+            assert!(result.collisions.is_empty(), "{:?}", result.collisions);
+            let deepest = result
+                .program
+                .steps()
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Rotary {
+                        to, center, tag, ..
+                    } if tag.kind == MoveKind::Cutting => Some(to.z - center.z),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                (offset - 1e-8..offset + 0.01).contains(&deepest),
+                "{kind:?}: {deepest}"
+            );
+            assert!(result.program.steps().iter().any(|step| matches!(
+                step, Step::Rotary { to, center, tag, .. }
+                    if tag.kind == MoveKind::Retract && (to.z - center.z - 26.).abs() < 1e-8
+            )));
+            if let Some(previous) = previous_program.replace(result.program.clone()) {
+                assert_ne!(previous, result.program);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires OCCT SDK; run explicitly for native qualification"]
 fn step_source_tolerances_preserve_validity_and_geometry_selection() {

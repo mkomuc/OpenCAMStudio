@@ -38,6 +38,20 @@ fn option_operation_key(op: &Operation, name: &str) -> &'static str {
     }
 }
 
+fn numeric_operation_key(op: &Operation, field: Field) -> &'static str {
+    if matches!(op, Operation::Adaptive(_))
+        && (operation_tabs::field_tab(field) == OperationTab::Linking
+            || matches!(
+                field,
+                Field::RampFeed | Field::LeadInFeed | Field::LeadOutFeed
+            ))
+    {
+        "3D Adaptive Clearing"
+    } else {
+        operation_key(op)
+    }
+}
+
 impl App {
     fn parameter_default_key(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
@@ -51,10 +65,10 @@ impl App {
         Some(name)
     }
 
-    pub(super) fn user_default_source(&self, op: &Operation, name: &str) -> Option<&str> {
+    fn user_default_source(&self, kind: &str, name: &str) -> Option<&str> {
         self.settings
             .parameter_defaults
-            .get(operation_key(op))?
+            .get(kind)?
             .get(name)
             .map(String::as_str)
     }
@@ -80,11 +94,12 @@ impl App {
 
     fn user_parameter_default(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
-        if let Some(source) = self.user_default_source(op, &self.parameter_default_key(field)?) {
+        let kind = numeric_operation_key(op, field);
+        if let Some(source) = self.user_default_source(kind, &self.parameter_default_key(field)?) {
             return Some(source.into());
         }
         if field == Field::HelixDiameter {
-            let radius = self.user_default_source(op, "plungeA.Helix")?;
+            let radius = self.user_default_source(kind, "plungeA.Helix")?;
             let radius = radius.trim();
             return Some(if let Some(expression) = radius.strip_prefix('=') {
                 format!("=({expression}) * 2")
@@ -303,7 +318,12 @@ impl App {
         if self.field_invalid(field) || self.parameter_display_result(field).is_err() {
             return;
         }
-        self.save_default_source(operation_key(op), name, source.trim().to_owned(), save);
+        self.save_default_source(
+            numeric_operation_key(op, field),
+            name,
+            source.trim().to_owned(),
+            save,
+        );
     }
 
     fn save_default_source(

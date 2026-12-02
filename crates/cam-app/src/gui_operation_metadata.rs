@@ -389,11 +389,11 @@ pub(super) fn operation_fields(op: &Operation) -> Vec<Field> {
     if op.rotary_surface().is_some() {
         fields.retain(|field| {
             matches!(
+                super::operation_tabs::field_tab(*field),
+                OperationTab::Tool | OperationTab::Linking
+            ) || matches!(
                 field,
-                Field::SpindleRpm
-                    | Field::Feed
-                    | Field::PlungeFeed
-                    | Field::AdaptiveTolerance
+                Field::AdaptiveTolerance
                     | Field::AdaptiveOptimalLoad
                     | Field::Stepdown
                     | Field::ParallelStepover

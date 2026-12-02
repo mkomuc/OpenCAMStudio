@@ -404,6 +404,8 @@ impl OperationHeightSettings {
         let operation = context.operation;
         let stock_top = if let Some(wrap) = operation.rotary_wrap() {
             wrap.stock_top(document)?
+        } else if operation.rotary_surface().is_some() {
+            context.stock_max[2]
         } else {
             document
                 .setup()

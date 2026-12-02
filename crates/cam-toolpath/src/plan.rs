@@ -72,7 +72,15 @@ pub fn build_job(
             if op.rotary_surface().is_some() {
                 let blank =
                     rotary_blank.get_or_insert_with(|| crate::rotary_surface::Blank::resolve(doc));
-                crate::rotary_surface::compute(op, env, token, stock_to_leave, geometry, blank)
+                crate::rotary_surface::compute(
+                    op,
+                    env,
+                    token,
+                    stock_to_leave,
+                    geometry,
+                    blank,
+                    heights,
+                )
             } else {
                 compute_with_stock(op, env, token, stock_to_leave, geometry, heights)
             }
@@ -236,6 +244,7 @@ pub fn build_job_cached_with_preview(
                             stock_to_leave,
                             geometry,
                             blank,
+                            heights,
                         )
                     } else {
                         compute_with_stock_and_preview(
@@ -586,8 +595,12 @@ fn build_job_with_compute_and_progress(
         let configured = setup
             .height_settings
             .get(&operation.id())
-            .filter(|_| automatic.is_none() && !rotary_surface)
+            .filter(|_| automatic.is_none())
             .map(|settings| settings.resolve(doc, operation));
+        let configured_cutting = configured
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|heights| heights.cutting());
         if let Some(Ok(heights)) = configured {
             env.heights = heights.safety();
         }
@@ -682,16 +695,13 @@ fn build_job_with_compute_and_progress(
                             cancel,
                             stock_to_leave,
                             operation_geometry,
-                            None,
+                            configured_cutting,
                         )
                     } else {
                         compute_at_heights(
                             operation,
                             &env,
-                            configured
-                                .as_ref()
-                                .and_then(|r| r.as_ref().ok())
-                                .map_or(binding.effective_heights(), |h| h.cutting()),
+                            configured_cutting.unwrap_or_else(|| binding.effective_heights()),
                             cancel,
                             ComputeContext {
                                 stock_to_leave,
@@ -710,7 +720,7 @@ fn build_job_with_compute_and_progress(
                 cancel,
                 stock_to_leave,
                 operation_geometry,
-                None,
+                configured_cutting,
             )
         } else if let Some(Ok(heights)) = configured {
             compute_at_heights(
@@ -748,7 +758,7 @@ fn build_job_with_compute_and_progress(
                 None,
             )
         };
-        if let Some(Ok(heights)) = configured {
+        if let Some(Ok(heights)) = configured.filter(|_| !rotary_surface) {
             apply_operation_approach(&mut result.program, heights, env.heights.retract, operation);
         }
         let failed = result.has_errors();

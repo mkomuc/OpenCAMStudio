@@ -95,13 +95,22 @@ pub(super) fn passes(
     {
         return Err("Rotary roughing requires positive stepdown and an inner radius between the tool offset and the blank radius".into());
     }
+    let (outer, minimum) = surface.cutting.map_or((blank, minimum), |heights| {
+        (
+            blank.min(offset.hypot(heights.top.max(0.))),
+            minimum.max(offset.hypot(heights.bottom.max(0.))),
+        )
+    });
+    if minimum >= outer {
+        return Ok(());
+    }
     let grid = Grid::build(surface, axial, (spacing / 3.).min(0.45))?;
     let lowest_floor = grid.floors.iter().copied().fold(f64::INFINITY, f64::min);
     let minimum = minimum.max(offset.hypot(lowest_floor.max(0.) + cam_geo::GRID_MM * 8.));
-    if minimum >= blank {
+    if minimum >= outer {
         return Ok(());
     }
-    let levels = count(blank - minimum, params.stepdown)?;
+    let levels = count(outer - minimum, params.stepdown)?;
     if levels > 2000 || levels.saturating_mul(grid.floors.len()) > 60_000_000 {
         return Err(
             "Rotary roughing exceeds the depth budget; increase stepdown or stepover".into(),
@@ -111,7 +120,7 @@ pub(super) fn passes(
         if surface.cancel.is_cancelled() {
             return Err("Rotary roughing cancelled".into());
         }
-        let radius = (blank - level as f64 * params.stepdown).max(minimum);
+        let radius = (outer - level as f64 * params.stepdown).max(minimum);
         let z = ((radius - offset) * (radius + offset)).sqrt();
         let mut clear = grid.layer(z);
         let direction = if params.climb { 1. } else { -1. };
@@ -131,12 +140,17 @@ pub(super) fn passes(
                     ends.reverse();
                 }
                 let path = spiral(ends, spacing)?;
+                let phase = params
+                    .start
+                    .or(params.end)
+                    .map_or(0., |xy| surface.preferred_angle(xy, z));
                 emit(
                     surface,
                     output,
-                    path.into_iter().map(|[u, a]| [u, a * direction]),
+                    path.into_iter().map(|[u, a]| [u, a * direction + phase]),
                     z,
                     tolerance,
+                    axial,
                 )?;
             }
             for row in clear.chunks_exact_mut(grid.columns) {
@@ -147,9 +161,10 @@ pub(super) fn passes(
         }
         offset_paths(
             surface, output, &grid, &clear, radius, z, spacing, tolerance, direction, reverse,
+            params,
         )?;
     }
-    Ok(())
+    output.finish_path(surface, axial)
 }
 
 fn runs(values: &[bool]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -178,6 +193,7 @@ fn offset_paths(
     tolerance: f64,
     direction: f64,
     reverse: bool,
+    params: AdaptiveParams,
 ) -> Result<(), String> {
     let circumference = TAU * radius;
     let dy = grid.da * radius;
@@ -233,21 +249,60 @@ fn offset_paths(
                 order
             }
         });
-        for mut path in paths {
-            if direction < 0. {
+        if direction < 0. {
+            for path in &mut paths {
                 path.reverse();
             }
+        }
+        prefer_endpoints(surface, &mut paths, params, z, radius);
+        let axial = [grid.min_axial, grid.x(grid.columns)];
+        for path in paths {
             emit(
                 surface,
                 output,
                 path.into_iter().map(|p| [p.x, p.y / radius]),
                 z,
                 tolerance,
+                axial,
             )?;
         }
         distance += step;
     }
     Ok(())
+}
+
+fn prefer_endpoints(
+    surface: &Surface,
+    paths: &mut [Vec<Point>],
+    params: AdaptiveParams,
+    z: f64,
+    radius: f64,
+) {
+    let distance = |p: Point, xy: [f64; 2]| {
+        let angle = surface.blank.contact_point([p.x, p.y / radius])[1];
+        let across = surface.offset * angle.cos() + z * angle.sin();
+        let point = surface.blank.point(p.x, across, z);
+        (point.x - xy[0]).hypot(point.y - xy[1])
+    };
+    if let Some(xy) = params.start {
+        if let Some((index, _)) = paths
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| distance(a[0], xy).total_cmp(&distance(b[0], xy)))
+        {
+            paths[..=index].rotate_right(1);
+        }
+    }
+    if let Some(xy) = params.end {
+        let start = usize::from(params.start.is_some());
+        if let Some(tail) = paths.get_mut(start..) {
+            if let Some((index, _)) = tail.iter().enumerate().min_by(|(_, a), (_, b)| {
+                distance(*a.last().unwrap(), xy).total_cmp(&distance(*b.last().unwrap(), xy))
+            }) {
+                tail[index..].rotate_left(1);
+            }
+        }
+    }
 }
 
 /// Clip a ring to one revolution while retaining adjacent segments in the
@@ -296,6 +351,7 @@ fn emit(
     path: impl Iterator<Item = [f64; 2]>,
     z: f64,
     tolerance: f64,
+    axial: [f64; 2],
 ) -> Result<(), String> {
     let mut points = Vec::<[f64; 3]>::new();
     let radius = z.hypot(output.offset);
@@ -317,5 +373,5 @@ fn emit(
             points.push([last[0], last[1], z]);
         }
     }
-    output.path(&points)
+    output.path(surface, &points, axial)
 }
