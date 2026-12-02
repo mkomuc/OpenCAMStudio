@@ -113,10 +113,17 @@ fn target_calculating(
 
 impl App {
     pub(super) fn record_status_messages(&mut self) {
-        if let Some(outcome) = self.controller.outcome() {
+        self.record_setup_status_messages(self.controller.active_setup_id());
+    }
+
+    pub(super) fn record_setup_status_messages(&mut self, id: u64) {
+        if let (Some(setup), Some(outcome)) = (
+            self.controller.setups().iter().find(|setup| setup.id == id),
+            self.controller.run_outcome_for_setup(id),
+        ) {
             self.status_messages.record(
                 outcome,
-                self.controller.inspection_setup(),
+                setup,
                 &self.controller.current_toolpath_fingerprints(),
                 self.controller.machine(),
                 self.settings.simulation.accuracy,
@@ -253,15 +260,12 @@ impl App {
                 .all(|number| setup.tools.iter().any(|tool| tool.number == *number))
         });
         let notice = self.status_notice(target, fingerprints);
+        let run_setup = self.controller.run_setup_id() == Some(setup.id);
         let running = !suppressed
             && !operations.is_empty()
-            && target_calculating(
-                target,
-                setup.id == self.controller.active_setup_id(),
-                self.controller.run_progress().as_ref(),
-            );
+            && target_calculating(target, run_setup, self.controller.run_progress().as_ref());
         let calculated = match target {
-            StatusTarget::Operation(id) if setup.id == self.controller.active_setup_id() => self
+            StatusTarget::Operation(id) if run_setup => self
                 .controller
                 .run_progress()
                 .is_some_and(|p| p.calculated_operations.contains(&id)),

@@ -16,17 +16,18 @@ impl App {
         use crate::JobPhase;
         use iced::widget::progress_bar;
 
-        let cancel = if self.controller.run_progress().is_some() {
+        let run_progress = self.controller.run_progress();
+        let cancel = if run_progress.is_some() {
             Message::CancelRun
         } else {
             Message::CancelOperationPreview
         };
-        let progress = self
-            .controller
-            .run_progress()
-            .or_else(|| self.operation_preview.progress())?;
-        let has_preview = self.controller.run_preview().is_some()
-            || self.operation_preview.running_preview().is_some();
+        let has_preview = if run_progress.is_some() {
+            self.controller.run_preview().is_some()
+        } else {
+            self.running_operation_preview().is_some()
+        };
+        let progress = run_progress.or_else(|| self.operation_preview.progress())?;
         let label = match progress.phase {
             JobPhase::Queued => "Waiting to calculate…".into(),
             JobPhase::GeometryResolution => "Resolving machining geometry…".into(),
@@ -128,7 +129,6 @@ impl App {
         if self.controller.inspection_setup().operations.is_empty()
             && self.controller.inspection_setup().stock != cam_model::Stock::PreviousSetup
         {
-            self.controller.cancel_run();
             self.status = "No operations to run.".into();
             return;
         }
@@ -236,7 +236,13 @@ impl App {
                     self.pending_toolpath_export = Some(stamp.clone());
                 }
                 if action == ToolpathAction::Simulate {
-                    self.pending_simulation = Some(stamp.clone());
+                    let operation = self
+                        .focus_ops
+                        .iter()
+                        .next()
+                        .copied()
+                        .filter(|_| self.focus_ops.len() == 1);
+                    self.pending_simulation = Some((stamp.clone(), operation));
                     self.show_stock = true;
                 }
                 if action == ToolpathAction::ProcessingTime {
@@ -271,7 +277,11 @@ impl App {
         iced::Task::none()
     }
     pub(super) fn report_run(&mut self) {
-        let Some(outcome) = self.controller.outcome() else {
+        self.report_setup_run(self.controller.active_setup_id());
+    }
+
+    pub(super) fn report_setup_run(&mut self, setup_id: u64) {
+        let Some(outcome) = self.controller.run_outcome_for_setup(setup_id) else {
             return;
         };
         let errors = outcome
@@ -295,6 +305,16 @@ impl App {
                 "Run incomplete. Run the job again before exporting.".to_string()
             }
         };
+        if setup_id != self.controller.active_setup_id() {
+            if let Some(setup) = self
+                .controller
+                .setups()
+                .iter()
+                .find(|setup| setup.id == setup_id)
+            {
+                self.status = format!("{} · {}", setup.name, self.status);
+            }
+        }
     }
     /// A read-only editor provides native drag selection, Select All and Copy.
     pub(super) fn output(&self) -> Element<'_, Message> {

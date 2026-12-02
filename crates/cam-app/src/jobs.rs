@@ -1,5 +1,5 @@
-//! One bounded worker lane, one replaceable pending request. Edits cancel all
-//! phases; request/revision/fingerprint guards are checked before publication.
+//! A worker lane with ordered requests. Edits cancel all phases;
+//! request/revision/fingerprint guards are checked before publication.
 use crate::controller::{narrowest_cut_width, sim_profile, MAX_SIM_CELLS_ACROSS};
 use crate::RunOutcome;
 use cam_cldata::{Program, SpindleDir};
@@ -11,6 +11,7 @@ use cam_toolpath::{
     build_job_cached_with_preview, CancelToken, Diagnostic, DiagnosticCode, JobCompletion,
     OperationCache, PlanRequest,
 };
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 
 #[path = "job_simulation.rs"]
@@ -393,9 +394,12 @@ struct JobRequest {
     stamp: JobStamp,
     inputs: JobInputs,
     cache: OperationCache,
+    options: RunOptions,
 }
 struct Running {
     stamp: JobStamp,
+    setup_id: u64,
+    automatic: bool,
     cancel: CancelToken,
     receiver: mpsc::Receiver<JobEvent>,
 }
@@ -409,8 +413,15 @@ enum PreviewUpdate {
 }
 pub(crate) struct JobOutput {
     pub stamp: JobStamp,
+    pub setup_id: u64,
+    pub automatic: bool,
     pub outcome: RunOutcome,
     pub cache: OperationCache,
+}
+#[derive(Default)]
+pub(crate) struct RunOptions {
+    pub recompute: Vec<u32>,
+    pub automatic: bool,
 }
 #[cfg(test)]
 type TestHook = Arc<dyn Fn(&CancelToken) + Send + Sync>;
@@ -420,7 +431,7 @@ pub(crate) struct JobService {
     serial: u64,
     expected: Option<JobStamp>,
     running: Option<Running>,
-    queued: Option<JobRequest>,
+    queued: VecDeque<JobRequest>,
     progress: Progress,
     preview: Option<RunOutcome>,
     preview_revision: usize,
@@ -428,6 +439,7 @@ pub(crate) struct JobService {
     hook: Option<TestHook>,
 }
 impl JobService {
+    #[cfg(feature = "gui")]
     pub fn start(
         &mut self,
         revision: u64,
@@ -436,19 +448,33 @@ impl JobService {
         cache: OperationCache,
     ) -> JobStamp {
         self.cancel();
+        self.enqueue(revision, fingerprint, inputs, cache, RunOptions::default())
+    }
+
+    pub fn enqueue(
+        &mut self,
+        revision: u64,
+        fingerprint: String,
+        inputs: JobInputs,
+        cache: OperationCache,
+        options: RunOptions,
+    ) -> JobStamp {
         self.serial = self.serial.checked_add(1).expect("request IDs exhausted");
         let stamp = JobStamp {
             request_id: self.serial,
             revision,
             input_fingerprint: fingerprint,
         };
-        self.expected = Some(stamp.clone());
-        self.queued = Some(JobRequest {
+        self.queued.push_back(JobRequest {
             stamp: stamp.clone(),
             inputs,
             cache,
+            options,
         });
-        self.progress = Progress::default();
+        if self.expected.is_none() {
+            self.expected = Some(stamp.clone());
+            self.progress = Progress::default();
+        }
         self.launch_queued();
         stamp
     }
@@ -456,7 +482,7 @@ impl JobService {
         if self.running.is_some() {
             return;
         }
-        let Some(request) = self.queued.take() else {
+        let Some(request) = self.queued.pop_front() else {
             return;
         };
         let stamp = request.stamp.clone();
@@ -467,12 +493,16 @@ impl JobService {
         #[cfg(test)]
         let hook = self.hook.clone();
         let failure_sender = sender.clone();
-        let setup_id = request.inputs.document.setup().id;
+        let setup_id = request.inputs.document.active_setup_id;
+        let automatic = request.options.automatic;
         let simulation = self.simulation.clone();
         let spawned = std::thread::Builder::new()
             .name("machining-job".into())
             .spawn(move || {
                 let mut cache = request.cache;
+                if !request.options.recompute.is_empty() {
+                    cache.invalidate_operations(&request.options.recompute);
+                }
                 let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(test)]
                     if let Some(hook) = hook {
@@ -500,6 +530,8 @@ impl JobService {
                 outcome.stamp = Some(request.stamp.clone());
                 let _ = sender.send(JobEvent::Finished(Box::new(JobOutput {
                     stamp: request.stamp,
+                    setup_id,
+                    automatic,
                     outcome,
                     cache,
                 })));
@@ -507,6 +539,8 @@ impl JobService {
         if let Err(error) = spawned {
             let _ = failure_sender.send(JobEvent::Finished(Box::new(JobOutput {
                 stamp: stamp.clone(),
+                setup_id,
+                automatic,
                 cache: OperationCache::default(),
                 outcome: RunOutcome {
                     completion: JobCompletion::Failed,
@@ -522,6 +556,8 @@ impl JobService {
         }
         self.running = Some(Running {
             stamp,
+            setup_id,
+            automatic,
             cancel,
             receiver,
         });
@@ -533,6 +569,22 @@ impl JobService {
     pub fn pending(&self) -> bool {
         self.expected.is_some()
     }
+    pub fn pending_setup_id(&self) -> Option<u64> {
+        let stamp = self.expected.as_ref()?;
+        if let Some(running) = self.running.as_ref().filter(|r| &r.stamp == stamp) {
+            return Some(running.setup_id);
+        }
+        self.queued
+            .front()
+            .map(|r| r.inputs.document.active_setup_id)
+    }
+    pub fn has_request_for_setup(&self, id: u64) -> bool {
+        self.pending_setup_id() == Some(id)
+            || self
+                .queued
+                .iter()
+                .any(|r| r.inputs.document.active_setup_id == id)
+    }
     pub fn progress(&self) -> Option<JobProgress> {
         self.pending().then(|| self.progress.get())
     }
@@ -541,7 +593,7 @@ impl JobService {
             running.cancel.cancel();
         }
         self.expected = None;
-        self.queued = None;
+        self.queued.clear();
         self.preview = None;
     }
     #[cfg(any(feature = "gui", test))]
@@ -583,6 +635,8 @@ impl JobService {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     break Some(JobOutput {
                         stamp: running.stamp.clone(),
+                        setup_id: running.setup_id,
+                        automatic: running.automatic,
                         cache: Default::default(),
                         outcome: RunOutcome {
                             completion: JobCompletion::Failed,
@@ -600,25 +654,27 @@ impl JobService {
         let result = result.filter(|output| {
             self.expected.as_ref() == Some(&output.stamp) && output.stamp.revision == revision
         });
-        if result.is_some() {
-            self.expected = None;
-            self.preview = None;
-        } else if self
-            .expected
-            .as_ref()
-            .is_some_and(|stamp| stamp.revision != revision)
+        self.preview = None;
+        if let Some(output) = &result {
+            if let Some(next) = self.queued.front_mut() {
+                next.cache = output.cache.clone();
+            }
+        }
+        if self
+            .queued
+            .front()
+            .is_some_and(|r| r.stamp.revision != revision)
         {
             self.cancel();
         }
+        self.expected = self.queued.front().map(|r| r.stamp.clone());
+        self.progress = Progress::default();
         self.launch_queued();
-        if self.running.is_none() {
-            self.expected = None;
-        }
         result
     }
     /// Keep polling until a cancelled lane drains, even if no result can publish.
     pub fn needs_poll(&self) -> bool {
-        self.running.is_some() || self.queued.is_some()
+        self.running.is_some() || !self.queued.is_empty()
     }
 }
 impl Drop for JobService {
@@ -655,6 +711,8 @@ mod tests {
         jobs.expected = Some(stamp.clone());
         jobs.running = Some(Running {
             stamp: stamp.clone(),
+            setup_id: 0,
+            automatic: false,
             cancel: CancelToken::new(),
             receiver,
         });
@@ -719,6 +777,8 @@ mod tests {
             sender
                 .send(JobEvent::Finished(Box::new(JobOutput {
                     stamp: wrong,
+                    setup_id: 0,
+                    automatic: false,
                     outcome: RunOutcome {
                         completion: JobCompletion::Complete,
                         ..Default::default()
@@ -731,6 +791,8 @@ mod tests {
             jobs.expected = Some(stamp.clone());
             jobs.running = Some(Running {
                 stamp,
+                setup_id: 0,
+                automatic: false,
                 receiver,
                 cancel: CancelToken::new(),
             });

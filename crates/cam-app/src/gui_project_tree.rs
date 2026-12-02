@@ -189,8 +189,6 @@ impl App {
     }
 
     pub(super) fn clear_browser_selection(&mut self) {
-        self.pending_simulation = None;
-        self.pending_processing_time = None;
         self.cad_filter_explicit = false;
         self.geometry_additive = false;
         self.geometry_auto_pick = false;
@@ -287,14 +285,10 @@ impl App {
                     self.controller.select(Selection::Setup);
                     self.model_view = None;
                     self.expanded_patterns.insert(*id);
-                    self.pending_simulation = None;
-                    self.pending_processing_time = None;
                 }
                 iced::Task::none()
             }
             _ => {
-                self.pending_simulation = None;
-                self.pending_processing_time = None;
                 self.end_setup_draft();
                 self.operation_draft = None;
                 self.stock_to_leave_draft = None;
@@ -2540,6 +2534,7 @@ mod tests {
         );
         assert!(app.tree_menu.is_none());
         assert!(app.open_op_menu.is_none());
+        send(&mut app, Message::ClickOp(ids[2]));
         drain_context_job(&mut app);
         assert!(app.simulation.is_some());
         assert!(app.show_stock);
@@ -2700,7 +2695,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_selection_and_cancelling_preview_discards_obsolete_work() {
+    fn switching_and_cancelling_keep_the_correct_preview_and_verified_program() {
         let (mut app, ids) = tree_app();
         app.end_setup_draft();
         app.refresh_fields();

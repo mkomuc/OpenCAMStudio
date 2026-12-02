@@ -277,7 +277,7 @@ pub struct AppController {
     operation_cache: cam_toolpath::OperationCache,
     toolpath_fingerprints: BTreeMap<u32, String>,
     saved_verification: BTreeMap<u64, crate::project::StoredVerification>,
-    automatic_toolpath_run: bool,
+    inactive_outcomes: BTreeMap<u64, RunOutcome>,
     simulation_accuracy: f32,
     block_export_on_verification_errors: bool,
     operation_id_floor: u32,
@@ -607,7 +607,7 @@ impl AppController {
             operation_cache: Default::default(),
             toolpath_fingerprints: Default::default(),
             saved_verification: Default::default(),
-            automatic_toolpath_run: false,
+            inactive_outcomes: Default::default(),
             simulation_accuracy: 1.0,
             block_export_on_verification_errors: true,
             operation_id_floor: 0,
@@ -3029,7 +3029,6 @@ impl AppController {
     /// Run synchronously for CLI/tests, through the same services as GUI workers.
     pub fn run(&mut self, cancel: &CancelToken) -> &RunOutcome {
         self.cancel_run();
-        self.automatic_toolpath_run = false;
         let inputs = self.job_inputs();
         let mut cache = std::mem::take(&mut self.operation_cache);
         let result = inputs.execute(
@@ -3039,10 +3038,7 @@ impl AppController {
             &mut Default::default(),
         );
         self.operation_cache = cache;
-        self.outcome = Some(result);
-        self.record_toolpath_fingerprints();
-        self.remember_full_verification(None);
-        self.nc = None;
+        self.publish_run(self.active_setup_id, result, None, false);
         self.outcome.as_ref().unwrap()
     }
     /// Build a document from the current geometry and seed defaults. When
@@ -3327,6 +3323,7 @@ impl AppController {
             .expect("document revision exhausted");
         self.jobs.cancel();
         self.outcome = None;
+        self.inactive_outcomes.clear();
         self.nc = None;
     }
 }

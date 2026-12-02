@@ -2543,7 +2543,7 @@ struct App {
     open_op_menu: Option<u32>,
     /// Export only the exact context-menu job that requested a save dialog.
     pending_toolpath_export: Option<crate::JobStamp>,
-    pending_simulation: Option<crate::JobStamp>,
+    pending_simulation: Option<(crate::JobStamp, Option<u32>)>,
     pending_processing_time: Option<processing_time_view::PendingProcessingTime>,
     processing_time_dialog: Option<processing_time_view::ProcessingTimeDialog>,
     simulation: Option<SimulationPlayer>,
@@ -4837,8 +4837,6 @@ impl App {
                 | Message::SetupDelete(_)
         ) {
             self.model_view = None;
-            self.pending_simulation = None;
-            self.pending_processing_time = None;
         }
         // Any action other than opening a group-popup closes the open one (so a
         // command picked from a popup, or a click elsewhere, dismisses it).
@@ -7144,48 +7142,48 @@ impl App {
             }
             Message::PollRun => {
                 self.poll_operation_preview();
-                if self.controller.poll_run() {
-                    self.record_status_messages();
-                    self.report_run();
-                    if let Some(pending) = self.pending_processing_time.take() {
-                        if self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&pending.stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        }) {
+                if let Some(setup) = self.controller.poll_run_result() {
+                    self.record_setup_status_messages(setup);
+                    self.report_setup_run(setup);
+                    let outcome = self.controller.run_outcome_for_setup(setup).unwrap();
+                    let stamp = outcome.stamp.clone();
+                    let complete = outcome.completion == JobCompletion::Complete
+                        && setup == self.controller.active_setup_id();
+                    if let Some(pending) = self
+                        .pending_processing_time
+                        .take_if(|pending| Some(&pending.stamp) == stamp.as_ref())
+                    {
+                        if complete {
                             self.open_processing_time_dialog(pending);
                         }
                     }
-                    if self.pending_simulation.take().is_some_and(|stamp| {
-                        self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        })
-                    }) {
-                        let operation = (self.focus_ops.len() == 1)
-                            .then(|| self.focus_ops.iter().next().copied())
-                            .flatten();
-                        match SimulationPlayer::new_for_operation(&self.controller, operation) {
-                            Ok(mut player) => {
-                                player.sync_force_material(&self.library);
-                                player.configure(
-                                    &self.settings.simulation,
-                                    self.settings.view.stock_color,
-                                );
-                                self.simulation = Some(player);
-                                self.status =
-                                    "Simulation ready. Press Play or drag the timeline.".into();
+                    if let Some((_, operation)) = self
+                        .pending_simulation
+                        .take_if(|(requested, _)| Some(&*requested) == stamp.as_ref())
+                    {
+                        if complete {
+                            match SimulationPlayer::new_for_operation(&self.controller, operation) {
+                                Ok(mut player) => {
+                                    player.sync_force_material(&self.library);
+                                    player.configure(
+                                        &self.settings.simulation,
+                                        self.settings.view.stock_color,
+                                    );
+                                    self.simulation = Some(player);
+                                    self.status =
+                                        "Simulation ready. Press Play or drag the timeline.".into();
+                                }
+                                Err(error) => self.report_error(error),
                             }
-                            Err(error) => self.report_error(error),
                         }
                     }
-                    let export = self.pending_toolpath_export.take().is_some_and(|stamp| {
-                        self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        })
-                    });
-                    if export {
-                        return self.update(Message::ExportNc);
+                    if self.pending_toolpath_export.is_some()
+                        && self.pending_toolpath_export == stamp
+                    {
+                        self.pending_toolpath_export = None;
+                        if complete {
+                            return self.update(Message::ExportNc);
+                        }
                     }
                 }
             }
@@ -7199,7 +7197,7 @@ impl App {
                 self.pending_processing_time = None;
                 self.processing_time_dialog = None;
                 self.controller.cancel_run();
-                self.cancel_operation_preview();
+                self.suppress_operation_preview();
                 self.status = "Run cancelled. Run again before exporting.".into();
             }
             Message::CancelCadImport => {
@@ -9661,8 +9659,6 @@ impl App {
             Message::RenumberConfirmed(false) => {}
             Message::OpMenu(id) => {
                 self.inspector_active = false;
-                self.pending_simulation = None;
-                self.pending_processing_time = None;
                 // Context-clicking a member of the current highlight set keeps the
                 // whole set available to group commands; a fresh row establishes a
                 // one-operation selection.

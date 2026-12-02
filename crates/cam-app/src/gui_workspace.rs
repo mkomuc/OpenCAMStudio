@@ -670,9 +670,8 @@ impl App {
             _ => None,
         };
         let selected_geometry = self.editor_selected_geometry();
-        let operation_preview = self
-            .operation_preview_outcome()
-            .or_else(|| self.operation_preview.running_preview());
+        let running_preview = self.running_operation_preview();
+        let operation_preview = self.operation_preview_outcome().or(running_preview);
         // Playback geometry changes only when a new display frame is published.
         // Reuse its geometry during intervening ticks and camera/menu events.
         // Drafts have their own small semantic key as well.
@@ -700,7 +699,8 @@ impl App {
                     collision: player.collision_active(),
                 }),
             operation_preview: operation_preview.and_then(|o| o.stamp.clone()),
-            operation_preview_revision: self.operation_preview.preview_revision(),
+            operation_preview_revision: running_preview
+                .and_then(|_| self.operation_preview.preview_revision()),
             cad_selection: self.controller.cad_selection().to_vec(),
             cad_hover: self.cad_hover.clone(),
             cad_hidden: cad_hidden.clone(),

@@ -16,7 +16,6 @@ struct PreviewKey {
     setup: u64,
     scope: PreviewScope,
     accuracy: f32,
-    source: Option<crate::JobStamp>,
 }
 
 // Stock meshes and backplots can be large. Keep a bounded set of recently
@@ -32,9 +31,11 @@ pub(super) fn pattern_source_preview_id(op: u32) -> u64 {
 #[derive(Default)]
 pub(super) struct OperationPreview {
     key: Option<PreviewKey>,
+    pending: Option<PreviewKey>,
+    cancelled: Option<PreviewKey>,
     jobs: JobService,
     cache: Option<cam_toolpath::OperationCache>,
-    cache_inputs: Option<PreviewKey>,
+    cache_inputs: Option<(u64, u64)>,
     outcome: Option<Arc<crate::RunOutcome>>,
     completed: Vec<(PreviewKey, Arc<crate::RunOutcome>)>,
 }
@@ -79,55 +80,51 @@ impl App {
             setup: self.controller.active_setup_id(),
             scope,
             accuracy: self.settings.simulation.accuracy,
-            source: self.controller.outcome().and_then(|o| o.stamp.clone()),
         })
     }
 
     pub(super) fn sync_operation_preview(&mut self) {
-        self.operation_preview.completed.retain(|(key, _)| {
-            key.revision == self.controller.revision()
-                && key.accuracy == self.settings.simulation.accuracy
-                && key.source == self.controller.outcome().and_then(|o| o.stamp.clone())
-        });
-        // Verification/simulation has priority over background browser work.
-        if self.simulation.is_some() || self.controller.run_pending() {
-            self.operation_preview.jobs.cancel();
-            self.operation_preview.key = None;
-            self.operation_preview.outcome = None;
-            return;
-        }
+        let revision = self.controller.revision();
+        let accuracy = self.settings.simulation.accuracy;
+        let current = |key: &PreviewKey| key.revision == revision && key.accuracy == accuracy;
         let key = self.operation_preview_key();
-        if key == self.operation_preview.key {
-            return;
+        let preview = &mut self.operation_preview;
+        if preview.pending.as_ref().is_some_and(|key| !current(key)) {
+            preview.jobs.cancel();
+            preview.pending = None;
         }
-        self.operation_preview.jobs.cancel();
-        self.operation_preview.outcome = None;
-        let Some(key) = key else {
-            self.operation_preview.key = None;
+        preview.completed.retain(|(key, _)| current(key));
+        if key != preview.key {
+            if preview.cancelled != key {
+                preview.cancelled = None;
+            }
+            preview.outcome = None;
+            preview.key = key.clone();
+        }
+        let Some(key) = key.filter(|key| preview.cancelled.as_ref() != Some(key)) else {
             return;
         };
-        if let Some(index) = self
-            .operation_preview
+        if preview.outcome.is_some() {
+            return;
+        }
+        if let Some(index) = preview
             .completed
             .iter()
             .position(|(cached, _)| *cached == key)
         {
-            let cached = self.operation_preview.completed.remove(index);
-            self.operation_preview.outcome = Some(cached.1.clone());
-            self.operation_preview.completed.push(cached);
-            self.operation_preview.key = Some(key);
+            let cached = preview.completed.remove(index);
+            preview.outcome = Some(cached.1.clone());
+            preview.completed.push(cached);
             return;
         }
-        let reuse = self
-            .operation_preview
-            .cache_inputs
-            .as_ref()
-            .is_some_and(|old| {
-                old.revision == key.revision && old.setup == key.setup && old.source == key.source
-            });
-        if !reuse {
-            self.operation_preview.cache = Some(self.controller.operation_preview_cache());
-            self.operation_preview.cache_inputs = Some(key.clone());
+        // A running preview owns its snapshot. The current view only chooses
+        // which result to display and which preview to request when the lane frees up.
+        if preview.pending.is_some() || self.simulation.is_some() || self.controller.run_pending() {
+            return;
+        }
+        if preview.cache_inputs != Some((key.revision, key.setup)) {
+            preview.cache = Some(self.controller.operation_preview_cache());
+            preview.cache_inputs = Some((key.revision, key.setup));
         }
         let mut inputs = self.controller.job_inputs();
         inputs.simulation_accuracy = key.accuracy;
@@ -188,44 +185,57 @@ impl App {
                 document.excluded_operations.extend(later);
             }
         }
-        self.operation_preview.jobs.start(
+        preview.jobs.start(
             key.revision,
             format!("operation-preview:{}:{:?}", key.setup, key.scope),
             inputs,
-            self.operation_preview.cache.clone().unwrap_or_default(),
+            preview.cache.clone().unwrap_or_default(),
         );
-        self.operation_preview.key = Some(key);
+        preview.pending = Some(key);
     }
 
     pub(super) fn poll_operation_preview(&mut self) {
         if let Some(result) = self.operation_preview.jobs.poll(self.controller.revision()) {
+            let Some(key) = self.operation_preview.pending.take() else {
+                return;
+            };
+            if key.accuracy != self.settings.simulation.accuracy {
+                return;
+            }
             self.operation_preview.cache = Some(result.cache);
             let outcome = Arc::new(result.outcome);
             if outcome.completion == JobCompletion::Complete {
-                if let Some(key) = &self.operation_preview.key {
-                    if self.operation_preview.completed.len() >= MAX_COMPLETED_PREVIEWS {
-                        self.operation_preview.completed.remove(0);
-                    }
-                    self.operation_preview
-                        .completed
-                        .push((key.clone(), outcome.clone()));
+                if self.operation_preview.completed.len() >= MAX_COMPLETED_PREVIEWS {
+                    self.operation_preview.completed.remove(0);
                 }
+                self.operation_preview
+                    .completed
+                    .push((key.clone(), outcome.clone()));
             }
-            self.operation_preview.outcome = Some(outcome);
+            if self.operation_preview.key.as_ref() == Some(&key) {
+                self.operation_preview.outcome = Some(outcome);
+            }
         }
     }
 
     pub(super) fn cancel_operation_preview(&mut self) {
         self.operation_preview.jobs.cancel();
-        self.operation_preview.outcome = None;
-        // Keep the current key so the next UI event does not restart a preview
-        // the user explicitly cancelled. A new selection/edit can request one.
-        self.operation_preview.key = self.operation_preview_key();
+        self.operation_preview.cancelled = self.operation_preview.pending.take();
+    }
+
+    pub(super) fn suppress_operation_preview(&mut self) {
+        self.operation_preview.cancelled = self.operation_preview_key();
     }
 
     pub(super) fn operation_preview_outcome(&self) -> Option<&crate::RunOutcome> {
         (self.operation_preview_key() == self.operation_preview.key)
             .then_some(self.operation_preview.outcome.as_deref())
+            .flatten()
+    }
+
+    pub(super) fn running_operation_preview(&self) -> Option<&crate::RunOutcome> {
+        (self.operation_preview_key() == self.operation_preview.pending)
+            .then(|| self.operation_preview.running_preview())
             .flatten()
     }
 
@@ -265,6 +275,8 @@ impl OperationPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
 
     fn preview_app() -> (App, [u32; 2]) {
         let (mut app, _) = App::new();
@@ -308,6 +320,74 @@ mod tests {
         app.controller.select(Selection::Operation(id));
         app.focus_ops = BTreeSet::from([id]);
         app.sync_operation_preview();
+    }
+
+    fn gate_preview(
+        app: &mut App,
+    ) -> (mpsc::Receiver<cam_toolpath::CancelToken>, mpsc::Sender<()>) {
+        let (entered, receiver) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        app.operation_preview
+            .jobs
+            .set_test_hook(Arc::new(move |token| {
+                entered.send(token.clone()).unwrap();
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }));
+        (receiver, release)
+    }
+
+    #[test]
+    fn a_preview_finishes_offscreen_and_is_reused_when_selected_again() {
+        let (mut app, ids) = preview_app();
+        let (entered, release) = gate_preview(&mut app);
+
+        let _ = app.update(Message::ClickOp(ids[0]));
+        let token = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = app.update(Message::ClickOp(ids[1]));
+        let _ = app.update(Message::CadPicked(Vec::new()));
+        assert!(app.focus_ops.is_empty());
+        assert!(!token.is_cancelled());
+        assert!(app.operation_preview.progress().is_some());
+        assert!(app.running_operation_preview().is_none());
+        release.send(()).unwrap();
+        app.drain_operation_preview();
+        assert!(app.operation_preview_outcome().is_none());
+
+        let _ = app.update(Message::ClickOp(ids[0]));
+        let outcome = app.operation_preview_outcome().unwrap();
+        assert_eq!(outcome.stamp.as_ref().unwrap().request_id, 1);
+        assert!(outcome.stock_operations.contains(&Some(ids[0])));
+        assert!(!outcome.stock_operations.contains(&Some(ids[1])));
+        assert!(!app.operation_preview.needs_poll());
+    }
+
+    #[test]
+    fn input_changes_and_explicit_cancellation_stop_offscreen_previews() {
+        for edit in [true, false] {
+            let (mut app, ids) = preview_app();
+            let (entered, release) = gate_preview(&mut app);
+            let _ = app.update(Message::ClickOp(ids[0]));
+            let token = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let _ = app.update(Message::CadPicked(Vec::new()));
+            assert!(!token.is_cancelled());
+
+            if edit {
+                app.controller.edit_operation(ids[0], |op| {
+                    let Operation::Drill(drill) = op else {
+                        panic!()
+                    };
+                    drill.depth = 1.;
+                });
+                app.sync_operation_preview();
+            } else {
+                let _ = app.update(Message::CancelOperationPreview);
+            }
+            assert!(token.is_cancelled());
+            release.send(()).unwrap();
+            app.drain_operation_preview();
+            assert!(app.operation_preview.completed.is_empty());
+        }
     }
 
     #[test]
@@ -401,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn operation_preview_cache_invalidates_on_edits_accuracy_and_new_source() {
+    fn operation_preview_cache_tracks_edits_and_accuracy_but_survives_verification() {
         let (mut app, ids) = preview_app();
         focus(&mut app, ids[0]);
         app.drain_operation_preview();
@@ -428,6 +508,7 @@ mod tests {
             app.operation_preview.outcome.as_ref().unwrap(),
             &accurate
         ));
+        let edited = app.operation_preview.outcome.clone().unwrap();
 
         app.controller.start_run();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -437,9 +518,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         focus(&mut app, ids[0]);
-        assert!(app.operation_preview.completed.is_empty());
-        assert!(app.operation_preview_outcome().is_none());
-        app.drain_operation_preview();
+        assert!(app.operation_preview.progress().is_none());
+        assert!(Arc::ptr_eq(
+            app.operation_preview.outcome.as_ref().unwrap(),
+            &edited
+        ));
     }
 
     fn has_hole(scene: &Scene, operation: u32, instance: u32, at: [f32; 2]) -> bool {
