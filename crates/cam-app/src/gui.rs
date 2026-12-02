@@ -3494,6 +3494,7 @@ enum Message {
     ToolpathCommand(TreeNode, ToolpathAction),
     ProcessingTimeFeedOverride(String),
     ProcessingTimeClose,
+    CancelProcessingTime,
     SimulationPlayPause,
     SimulationToolpathStart,
     SimulationPreviousOperation,
@@ -7142,6 +7143,17 @@ impl App {
             }
             Message::PollRun => {
                 self.poll_operation_preview();
+                if let Some((stamp, estimate)) = self.controller.poll_processing_time() {
+                    if let Some(pending) = self
+                        .pending_processing_time
+                        .take_if(|pending| pending.stamp == stamp)
+                    {
+                        self.open_processing_time_dialog(pending.label, estimate);
+                    }
+                }
+                if self.controller.processing_time_progress().is_none() {
+                    self.pending_processing_time = None;
+                }
                 if let Some(setup) = self.controller.poll_run_result() {
                     self.record_setup_status_messages(setup);
                     self.report_setup_run(setup);
@@ -7149,14 +7161,6 @@ impl App {
                     let stamp = outcome.stamp.clone();
                     let complete = outcome.completion == JobCompletion::Complete
                         && setup == self.controller.active_setup_id();
-                    if let Some(pending) = self
-                        .pending_processing_time
-                        .take_if(|pending| Some(&pending.stamp) == stamp.as_ref())
-                    {
-                        if complete {
-                            self.open_processing_time_dialog(pending);
-                        }
-                    }
                     if let Some((_, operation)) = self
                         .pending_simulation
                         .take_if(|(requested, _)| Some(&*requested) == stamp.as_ref())
@@ -7181,10 +7185,14 @@ impl App {
                 self.cancel_operation_preview();
                 self.status = "Operation preview cancelled.".into();
             }
+            Message::CancelProcessingTime => {
+                self.pending_processing_time = None;
+                self.controller.cancel_processing_time();
+                self.status = "Processing time estimate cancelled.".into();
+            }
             Message::CancelRun => {
                 self.pending_toolpath_export = None;
                 self.pending_simulation = None;
-                self.pending_processing_time = None;
                 self.processing_time_dialog = None;
                 self.controller.cancel_run();
                 self.suppress_operation_preview();
@@ -9756,7 +9764,10 @@ impl App {
             } else {
                 iced::Subscription::none()
             },
-            if self.controller.run_needs_poll() || self.operation_preview.needs_poll() {
+            if self.controller.run_needs_poll()
+                || self.operation_preview.needs_poll()
+                || self.controller.processing_time_needs_poll()
+            {
                 iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::PollRun)
             } else {
                 iced::Subscription::none()

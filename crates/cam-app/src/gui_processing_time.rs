@@ -1,4 +1,4 @@
-//! UI for a processing-time estimate from the most recently completed toolpath run.
+//! UI for a processing-time estimate from a program for the requested scope.
 use super::*;
 use iced::widget::{column, row};
 
@@ -6,7 +6,6 @@ use iced::widget::{column, row};
 pub(super) struct PendingProcessingTime {
     pub(super) stamp: crate::JobStamp,
     pub(super) label: String,
-    pub(super) feed_override: String,
 }
 
 #[derive(Clone, Debug)]
@@ -18,16 +17,23 @@ pub(super) struct ProcessingTimeDialog {
 }
 
 impl App {
-    pub(super) fn open_processing_time_dialog(&mut self, pending: PendingProcessingTime) {
-        let estimate = self.processing_time_for("100");
+    pub(super) fn open_processing_time_dialog(
+        &mut self,
+        label: String,
+        estimate: Result<cam_cldata::ProcessingTime, String>,
+    ) {
         let base_estimate = estimate.clone();
+        self.status = if estimate.is_ok() {
+            "Processing time estimate ready.".into()
+        } else {
+            "Unable to estimate processing time.".into()
+        };
         self.processing_time_dialog = Some(ProcessingTimeDialog {
-            label: pending.label,
-            feed_override: pending.feed_override,
+            label,
+            feed_override: "100".into(),
             base_estimate,
             estimate,
         });
-        self.status = "Processing time estimate ready.".into();
     }
 
     pub(super) fn processing_time_feed_override_changed(&mut self, value: String) {
@@ -36,29 +42,6 @@ impl App {
             dialog.feed_override = value;
             dialog.estimate = estimate;
         }
-    }
-
-    fn processing_time_for(
-        &self,
-        override_text: &str,
-    ) -> Result<cam_cldata::ProcessingTime, String> {
-        let percent = override_text
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| "Enter a finite feed override greater than 0%.".to_string())?;
-        if !percent.is_finite() || percent <= 0.0 {
-            return Err("Enter a finite feed override greater than 0%.".into());
-        }
-        let outcome = self
-            .controller
-            .outcome()
-            .filter(|outcome| outcome.completion == JobCompletion::Complete)
-            .ok_or_else(|| "The completed toolpath is no longer available.".to_string())?;
-        outcome.program.processing_time(
-            self.controller.machine().rapid_rate,
-            self.controller.machine().tool_change_seconds,
-            percent,
-        )
     }
 
     pub(super) fn processing_time_overlay(&self) -> Option<Element<'_, Message>> {

@@ -84,6 +84,8 @@ pub(crate) struct JobInputs {
     pub preview_initial_stock: Option<cam_sim::StockSnapshot>,
     /// Generate editable source paths without simulating stock removal.
     pub toolpath_preview: bool,
+    /// Assemble the program for timing without simulating stock or rendering it.
+    pub planning_only: bool,
     /// Skip fixture verification for browser previews.
     pub display_only: bool,
     /// Sample actual removal along an existing program, without meshing/export changes.
@@ -192,7 +194,7 @@ impl JobInputs {
                         .count();
                     let mut completed = 0;
                     progress.set(JobPhase::Generation, 0, total, None);
-                    let show_preview = publish_preview.is_some();
+                    let show_preview = !self.planning_only && publish_preview.is_some();
                     let mut publish_region = |region: &Program| {
                         if let Some(publish) = publish_preview.as_deref_mut() {
                             let mut scene = self.path_scene(region, cancel);
@@ -242,6 +244,18 @@ impl JobInputs {
             };
             job
         };
+        if self.planning_only {
+            return RunOutcome {
+                completion: if cancel.is_cancelled() {
+                    JobCompletion::Cancelled
+                } else {
+                    job.completion
+                },
+                program: job.program,
+                diagnostics: job.diagnostics,
+                ..Default::default()
+            };
+        }
         let mut completion = job.completion;
         // Display the assembled path during stock and fixture verification.
         if let Some(publish) = publish_preview.filter(|_| {
@@ -538,6 +552,7 @@ impl JobService {
                     && request.inputs.preview_program.is_none()
                     && !request.inputs.display_only
                     && !request.inputs.toolpath_preview
+                    && !request.inputs.planning_only
                 {
                     outcome.verification_exclusions =
                         Some(request.inputs.document.excluded_operations.clone());

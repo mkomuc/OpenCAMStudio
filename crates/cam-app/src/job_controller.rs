@@ -12,6 +12,12 @@ pub(crate) enum PlaybackVerification {
     Pending(JobStamp),
 }
 
+#[cfg(feature = "gui")]
+pub(crate) enum ProcessingTimeRequest {
+    Ready(Result<cam_cldata::ProcessingTime, String>),
+    Pending(JobStamp),
+}
+
 impl AppController {
     #[cfg(feature = "gui")]
     pub(crate) fn operation_preview_cache(&self) -> cam_toolpath::OperationCache {
@@ -35,7 +41,7 @@ impl AppController {
         self.outcome = None;
         self.inactive_outcomes.clear();
         #[cfg(feature = "gui")]
-        self.clear_playback_verification();
+        self.clear_cached_runs();
         self.nc = None;
         true
     }
@@ -88,6 +94,7 @@ impl AppController {
             preview_resolution: None,
             preview_initial_stock: None,
             toolpath_preview: false,
+            planning_only: false,
             display_only: false,
             removal_analysis: false,
             stock_force_surfaces: false,
@@ -129,7 +136,8 @@ impl AppController {
         recompute: bool,
         include_predecessors: bool,
     ) -> Result<JobStamp, String> {
-        let (inputs, ids) = self.toolpath_inputs(operation, include_predecessors)?;
+        let (inputs, ids) =
+            Self::toolpath_inputs(self.job_inputs(), operation, include_predecessors)?;
         Ok(self.submit_run(
             inputs,
             RunOptions {
@@ -140,14 +148,13 @@ impl AppController {
     }
 
     fn toolpath_inputs(
-        &self,
+        mut inputs: JobInputs,
         operation: Option<u32>,
         include_predecessors: bool,
     ) -> Result<(JobInputs, Vec<u32>), String> {
-        if self.setups().is_empty() {
+        if inputs.document.setups.is_empty() {
             return Err("Create a setup before generating toolpaths.".into());
         }
-        let mut inputs = self.job_inputs();
         if let Some(id) = operation {
             let document = Arc::make_mut(&mut inputs.document);
             let operations = &document.setup().operations;
@@ -200,7 +207,7 @@ impl AppController {
         pattern_id: u64,
         recompute: bool,
     ) -> Result<JobStamp, String> {
-        let (inputs, ids) = self.pattern_toolpath_inputs(pattern_id)?;
+        let (inputs, ids) = Self::pattern_toolpath_inputs(self.job_inputs(), pattern_id)?;
         Ok(self.submit_run(
             inputs,
             RunOptions {
@@ -210,11 +217,13 @@ impl AppController {
         ))
     }
 
-    fn pattern_toolpath_inputs(&self, pattern_id: u64) -> Result<(JobInputs, Vec<u32>), String> {
-        if self.setups().is_empty() {
+    fn pattern_toolpath_inputs(
+        mut inputs: JobInputs,
+        pattern_id: u64,
+    ) -> Result<(JobInputs, Vec<u32>), String> {
+        if inputs.document.setups.is_empty() {
             return Err("Create a setup before generating toolpaths.".into());
         }
-        let mut inputs = self.job_inputs();
         let members: BTreeSet<u32> = inputs
             .document
             .setup()
@@ -252,7 +261,7 @@ impl AppController {
 
     #[cfg(feature = "gui")]
     pub(crate) fn recompute_operation_for_playback(&mut self, id: u32) -> Result<JobStamp, String> {
-        let (inputs, ids) = self.toolpath_inputs(Some(id), true)?;
+        let (inputs, ids) = Self::toolpath_inputs(self.job_inputs(), Some(id), true)?;
         Ok(self.submit_run(
             inputs,
             RunOptions {
@@ -270,8 +279,8 @@ impl AppController {
         pattern: Option<u64>,
     ) -> Result<PlaybackVerification, String> {
         let (inputs, ids) = match pattern {
-            Some(id) => self.pattern_toolpath_inputs(id)?,
-            None => self.toolpath_inputs(operation, true)?,
+            Some(id) => Self::pattern_toolpath_inputs(self.job_inputs(), id)?,
+            None => Self::toolpath_inputs(self.job_inputs(), operation, true)?,
         };
         let fingerprint = self.verification_fingerprint(&inputs);
         if let Some(stamp) = self
@@ -316,22 +325,37 @@ impl AppController {
 
     #[cfg(feature = "gui")]
     pub(crate) fn verified_stock_through(&self, operation: u32) -> Option<Arc<RunOutcome>> {
-        let (inputs, _) = self.toolpath_inputs(Some(operation), true).ok()?;
+        let (inputs, _) = Self::toolpath_inputs(self.job_inputs(), Some(operation), true).ok()?;
         self.matching_verification(&self.verification_fingerprint(&inputs))
     }
 
     #[cfg(feature = "gui")]
     fn matching_verification(&self, fingerprint: &str) -> Option<Arc<RunOutcome>> {
+        self.matching_setup_verification(self.active_setup_id, fingerprint)
+    }
+
+    #[cfg(feature = "gui")]
+    fn matching_setup_verification(
+        &self,
+        setup: u64,
+        fingerprint: &str,
+    ) -> Option<Arc<RunOutcome>> {
         let current = |outcome: &&Arc<RunOutcome>| {
             outcome.completion == JobCompletion::Complete
                 && outcome.stamp.as_ref().is_some_and(|stamp| {
                     stamp.revision == self.document_epoch && stamp.input_fingerprint == fingerprint
                 })
         };
-        self.outcome
+        let latest = if setup == self.active_setup_id {
+            self.outcome.as_ref()
+        } else {
+            self.inactive_outcomes.get(&setup)
+        };
+        latest
             .iter()
+            .copied()
             .chain(self.verified_scopes.iter().rev())
-            .chain(self.verified_setups.get(&self.active_setup_id))
+            .chain(self.verified_setups.get(&setup))
             .find(current)
             .cloned()
     }
@@ -346,9 +370,116 @@ impl AppController {
     }
 
     #[cfg(feature = "gui")]
-    pub(super) fn clear_playback_verification(&mut self) {
+    pub(super) fn clear_cached_runs(&mut self) {
         self.verified_setups.clear();
         self.verified_scopes.clear();
+        self.processing_time_jobs.cancel();
+        self.processing_time_estimates.clear();
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn request_processing_time(
+        &mut self,
+        setup: u64,
+        operation: Option<u32>,
+        pattern: Option<u64>,
+    ) -> Result<ProcessingTimeRequest, String> {
+        let setup = self
+            .setups()
+            .iter()
+            .find(|candidate| candidate.id == setup)
+            .ok_or("Setup no longer exists.")?;
+        let inputs = self.job_inputs_for_setup(setup);
+        let (mut inputs, _) = match pattern {
+            Some(id) => Self::pattern_toolpath_inputs(inputs, id)?,
+            None => Self::toolpath_inputs(inputs, operation, false)?,
+        };
+        let fingerprint = self.verification_fingerprint(&inputs);
+        if let Some(outcome) = self.matching_setup_verification(setup.id, &fingerprint) {
+            return Ok(ProcessingTimeRequest::Ready(
+                self.estimate_processing_time(&outcome.program),
+            ));
+        }
+        if let Some(saved) = self
+            .saved_verification
+            .get(&setup.id)
+            .filter(|saved| saved.fingerprint == fingerprint)
+        {
+            return Ok(ProcessingTimeRequest::Ready(
+                self.estimate_processing_time(&saved.program),
+            ));
+        }
+        if let Some(estimate) = self.processing_time_estimates.get(&fingerprint) {
+            return Ok(ProcessingTimeRequest::Ready(Ok(*estimate)));
+        }
+        if let Some(stamp) = self
+            .processing_time_jobs
+            .pending_verification(self.document_epoch, &fingerprint)
+        {
+            return Ok(ProcessingTimeRequest::Pending(stamp));
+        }
+        inputs.planning_only = true;
+        Ok(ProcessingTimeRequest::Pending(
+            self.processing_time_jobs.start(
+                self.document_epoch,
+                fingerprint,
+                inputs,
+                self.operation_cache.clone(),
+            ),
+        ))
+    }
+
+    #[cfg(feature = "gui")]
+    fn estimate_processing_time(
+        &self,
+        program: &Program,
+    ) -> Result<cam_cldata::ProcessingTime, String> {
+        program.processing_time(
+            self.machine.rapid_rate,
+            self.machine.tool_change_seconds,
+            100.,
+        )
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn poll_processing_time(
+        &mut self,
+    ) -> Option<(JobStamp, Result<cam_cldata::ProcessingTime, String>)> {
+        let result = self.processing_time_jobs.poll(self.document_epoch)?;
+        let estimate = if result.outcome.completion == JobCompletion::Complete {
+            let estimate = self.estimate_processing_time(&result.outcome.program);
+            if let Ok(estimate) = estimate {
+                self.processing_time_estimates
+                    .insert(result.stamp.input_fingerprint.clone(), estimate);
+            }
+            estimate
+        } else {
+            Err(result
+                .outcome
+                .diagnostics
+                .into_iter()
+                .find(|diagnostic| diagnostic.severity == Severity::Error)
+                .map_or_else(
+                    || "Unable to assemble the requested toolpath.".into(),
+                    |diagnostic| diagnostic.message,
+                ))
+        };
+        Some((result.stamp, estimate))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn processing_time_progress(&self) -> Option<JobProgress> {
+        self.processing_time_jobs.progress()
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn processing_time_needs_poll(&self) -> bool {
+        self.processing_time_jobs.needs_poll()
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn cancel_processing_time(&mut self) {
+        self.processing_time_jobs.cancel();
     }
 
     fn verification_fingerprint(&self, inputs: &JobInputs) -> String {
@@ -1361,6 +1492,47 @@ mod tests {
             "a previous-quality result cannot publish"
         );
         assert_eq!(app.job_inputs().simulation_accuracy, 0.5);
+    }
+
+    #[test]
+    #[cfg(feature = "gui")]
+    fn processing_time_assembles_cached_cuts_without_running_stock_verification() {
+        let mut app = app();
+        let setup = app.active_setup_id();
+        let verified = app.start_run();
+        drain(&mut app);
+        assert!(app.toolpath_is_up_to_date(1));
+        assert!(matches!(
+            app.request_processing_time(setup, Some(1), None),
+            Ok(ProcessingTimeRequest::Pending(_))
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            if let Some(result) = app.processing_time_jobs.poll(app.revision()) {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            assert_ne!(
+                app.processing_time_progress().unwrap().phase,
+                crate::JobPhase::Verification
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(result.outcome.completion, JobCompletion::Complete);
+        assert_eq!(result.cache.stats.reused, 1);
+        assert_eq!(result.cache.stats.computed, 0);
+        assert!(result.outcome.stock_snapshot.is_none());
+        assert!(result.outcome.stock_vertices.is_empty());
+        let ids: BTreeSet<_> = result
+            .outcome
+            .program
+            .steps()
+            .iter()
+            .filter_map(cam_cldata::Step::tag)
+            .map(|tag| tag.op_id)
+            .collect();
+        assert_eq!(ids, BTreeSet::from([1]));
+        assert_eq!(app.outcome().unwrap().stamp.as_ref(), Some(&verified));
     }
 
     #[test]

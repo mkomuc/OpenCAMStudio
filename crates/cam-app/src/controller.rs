@@ -46,7 +46,7 @@ mod export;
 #[path = "job_controller.rs"]
 mod job_controller;
 #[cfg(feature = "gui")]
-pub(crate) use job_controller::PlaybackVerification;
+pub(crate) use job_controller::{PlaybackVerification, ProcessingTimeRequest};
 
 #[path = "setups.rs"]
 mod setups;
@@ -293,6 +293,10 @@ pub struct AppController {
     verified_setups: BTreeMap<u64, Arc<RunOutcome>>,
     #[cfg(feature = "gui")]
     verified_scopes: std::collections::VecDeque<Arc<RunOutcome>>,
+    #[cfg(feature = "gui")]
+    processing_time_jobs: crate::jobs::JobService,
+    #[cfg(feature = "gui")]
+    processing_time_estimates: BTreeMap<String, cam_cldata::ProcessingTime>,
     simulation_accuracy: f32,
     block_export_on_verification_errors: bool,
     operation_id_floor: u32,
@@ -627,6 +631,10 @@ impl AppController {
             verified_setups: Default::default(),
             #[cfg(feature = "gui")]
             verified_scopes: Default::default(),
+            #[cfg(feature = "gui")]
+            processing_time_jobs: Default::default(),
+            #[cfg(feature = "gui")]
+            processing_time_estimates: Default::default(),
             simulation_accuracy: 1.0,
             block_export_on_verification_errors: true,
             operation_id_floor: 0,
@@ -3332,7 +3340,7 @@ impl AppController {
             .expect("document revision exhausted");
         self.jobs.cancel();
         #[cfg(feature = "gui")]
-        self.clear_playback_verification();
+        self.clear_cached_runs();
         self.nc = None;
     }
 
@@ -3346,7 +3354,7 @@ impl AppController {
         self.outcome = None;
         self.inactive_outcomes.clear();
         #[cfg(feature = "gui")]
-        self.clear_playback_verification();
+        self.clear_cached_runs();
         self.nc = None;
     }
 }

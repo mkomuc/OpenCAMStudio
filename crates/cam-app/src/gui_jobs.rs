@@ -1,6 +1,6 @@
 //! Background job presentation and output view.
 use super::*;
-use crate::controller::PlaybackVerification;
+use crate::controller::{PlaybackVerification, ProcessingTimeRequest};
 use iced::widget::column;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +18,12 @@ impl App {
         use iced::widget::progress_bar;
 
         let run_progress = self.controller.run_progress();
+        let timing_progress = self.controller.processing_time_progress();
+        let timing = run_progress.is_none() && timing_progress.is_some();
         let cancel = if run_progress.is_some() {
             Message::CancelRun
+        } else if timing {
+            Message::CancelProcessingTime
         } else {
             Message::CancelOperationPreview
         };
@@ -28,8 +32,11 @@ impl App {
         } else {
             self.running_operation_preview().is_some()
         };
-        let progress = run_progress.or_else(|| self.operation_preview.progress())?;
+        let progress = run_progress
+            .or(timing_progress)
+            .or_else(|| self.operation_preview.progress())?;
         let label = match progress.phase {
+            _ if timing => "Preparing the processing time estimate…".into(),
             JobPhase::Queued => "Waiting to calculate…".into(),
             JobPhase::GeometryResolution => "Resolving machining geometry…".into(),
             JobPhase::Generation => {
@@ -187,6 +194,39 @@ impl App {
             }
             _ => return iced::Task::none(),
         };
+        if action == ToolpathAction::ProcessingTime {
+            self.tree_menu = None;
+            self.open_op_menu = None;
+            self.pending_processing_time = None;
+            let label = match node {
+                TreeNode::Setup(id) => self
+                    .controller
+                    .setups()
+                    .iter()
+                    .find(|setup| setup.id == id)
+                    .map(|setup| format!("{} · setup #{id}", setup.name))
+                    .unwrap_or_else(|| format!("Setup #{id}")),
+                TreeNode::Operation(id) => format!("Operation #{id}"),
+                TreeNode::Pattern(id) => format!("Pattern #{id}"),
+                _ => unreachable!(),
+            };
+            match self
+                .controller
+                .request_processing_time(setup, operation, pattern)
+            {
+                Ok(ProcessingTimeRequest::Ready(estimate)) => {
+                    self.controller.cancel_processing_time();
+                    self.open_processing_time_dialog(label, estimate);
+                }
+                Ok(ProcessingTimeRequest::Pending(stamp)) => {
+                    self.pending_processing_time =
+                        Some(super::processing_time_view::PendingProcessingTime { stamp, label });
+                    self.status = "Preparing the processing time estimate…".into();
+                }
+                Err(error) => self.status = error,
+            }
+            return iced::Task::none();
+        }
         if let Err(error) = self.controller.activate_setup(setup) {
             self.status = error;
             return iced::Task::none();
@@ -261,30 +301,10 @@ impl App {
                 if action == ToolpathAction::Export {
                     self.pending_toolpath_export = Some(stamp.clone());
                 }
-                if action == ToolpathAction::ProcessingTime {
-                    self.pending_processing_time =
-                        Some(super::processing_time_view::PendingProcessingTime {
-                            stamp: stamp.clone(),
-                            label: match node {
-                                TreeNode::Setup(id) => self
-                                    .controller
-                                    .setups()
-                                    .iter()
-                                    .find(|setup| setup.id == id)
-                                    .map(|setup| format!("{} · setup #{id}", setup.name))
-                                    .unwrap_or_else(|| format!("Setup #{id}")),
-                                TreeNode::Operation(id) => format!("Operation #{id}"),
-                                TreeNode::Pattern(id) => format!("Pattern #{id}"),
-                                _ => "Program".to_string(),
-                            },
-                            feed_override: "100".to_string(),
-                        });
-                }
                 self.status = match action {
                     ToolpathAction::Recompute => "Recomputing toolpaths…",
-                    ToolpathAction::Simulate => unreachable!(),
                     ToolpathAction::Export => "Preparing toolpaths for post processing…",
-                    ToolpathAction::ProcessingTime => "Calculating processing time…",
+                    ToolpathAction::Simulate | ToolpathAction::ProcessingTime => unreachable!(),
                 }
                 .into();
             }

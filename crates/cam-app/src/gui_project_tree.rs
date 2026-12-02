@@ -2229,7 +2229,7 @@ mod tests {
 
     fn drain_context_job(app: &mut App) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while app.controller.run_needs_poll() {
+        while app.controller.run_needs_poll() || app.controller.processing_time_needs_poll() {
             send(app, Message::PollRun);
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -2841,27 +2841,25 @@ mod tests {
         let (mut app, ids) = tree_app();
         app.end_setup_draft();
         app.refresh_fields();
+        let selection = app.controller.selection();
         send(
             &mut app,
             Message::ToolpathCommand(TreeNode::Operation(ids[1]), ToolpathAction::ProcessingTime),
         );
-        assert_eq!(app.focus_ops, BTreeSet::from([ids[1]]));
+        assert_eq!(app.controller.selection(), selection);
         assert!(app.pending_processing_time.is_some());
+        assert!(!app.controller.run_needs_poll());
         drain_context_job(&mut app);
         assert!(app.pending_processing_time.is_none());
-        assert!(app.processing_time_dialog.is_some());
-        let selected_index = ids.iter().position(|id| *id == ids[1]).unwrap() as u32;
-        let motion_ops: BTreeSet<_> = app
-            .controller
-            .outcome()
+        let scoped_time = app
+            .processing_time_dialog
+            .as_ref()
             .unwrap()
-            .program
-            .steps()
-            .iter()
-            .filter_map(cam_cldata::Step::tag)
-            .map(|tag| tag.op_id)
-            .collect();
-        assert_eq!(motion_ops, BTreeSet::from([selected_index]));
+            .estimate
+            .clone()
+            .unwrap();
+        assert!(scoped_time.feed_distance_mm > 0.);
+        assert!(app.controller.outcome().is_none());
         send(&mut app, Message::ProcessingTimeFeedOverride("0".into()));
         assert!(app
             .processing_time_dialog
@@ -2878,7 +2876,7 @@ mod tests {
             Message::ToolpathCommand(TreeNode::Setup(setup_id), ToolpathAction::ProcessingTime),
         );
         assert!(app.pending_processing_time.is_some());
-        send(&mut app, Message::CancelRun);
+        send(&mut app, Message::CancelProcessingTime);
         assert!(app.pending_processing_time.is_none());
         assert!(app.processing_time_dialog.is_none());
 
@@ -2889,17 +2887,78 @@ mod tests {
         );
         drain_context_job(&mut app);
         assert!(app.processing_time_dialog.is_some());
-        let setup_motion_ops: BTreeSet<_> = app
-            .controller
-            .outcome()
+        let setup_time = app
+            .processing_time_dialog
+            .as_ref()
             .unwrap()
+            .estimate
+            .clone()
+            .unwrap();
+        assert_eq!(
+            setup_time.feed_distance_mm,
+            3. * scoped_time.feed_distance_mm
+        );
+        assert!(app.controller.outcome().is_none());
+    }
+
+    #[test]
+    fn processing_time_reuses_verified_setup_preserves_its_stock_and_reuses_a_scoped_estimate() {
+        let (mut app, ids) = tree_app();
+        app.end_setup_draft();
+        app.refresh_fields();
+        let setup = TreeNode::Setup(app.controller.active_setup_id());
+        send(
+            &mut app,
+            Message::ToolpathCommand(setup, ToolpathAction::Recompute),
+        );
+        drain_context_job(&mut app);
+        let verified = app.controller.outcome().unwrap();
+        let stamp = verified.stamp.clone();
+        let machine = app.controller.machine();
+        let expected = verified
             .program
-            .steps()
-            .iter()
-            .filter_map(cam_cldata::Step::tag)
-            .map(|tag| tag.op_id)
-            .collect();
-        assert_eq!(setup_motion_ops, BTreeSet::from([0, 1, 2]));
+            .processing_time(machine.rapid_rate, machine.tool_change_seconds, 100.)
+            .unwrap();
+
+        send(
+            &mut app,
+            Message::ToolpathCommand(setup, ToolpathAction::ProcessingTime),
+        );
+        assert!(app.pending_processing_time.is_none());
+        assert!(!app.controller.processing_time_needs_poll());
+        assert_eq!(
+            app.processing_time_dialog.as_ref().unwrap().estimate,
+            Ok(expected)
+        );
+        send(&mut app, Message::ProcessingTimeClose);
+
+        let operation = TreeNode::Operation(ids[1]);
+        send(
+            &mut app,
+            Message::ToolpathCommand(operation, ToolpathAction::ProcessingTime),
+        );
+        drain_context_job(&mut app);
+        let scoped = app
+            .processing_time_dialog
+            .as_ref()
+            .unwrap()
+            .estimate
+            .clone()
+            .unwrap();
+        assert!(scoped.feed_distance_mm < expected.feed_distance_mm);
+        send(&mut app, Message::ProcessingTimeClose);
+        send(
+            &mut app,
+            Message::ToolpathCommand(operation, ToolpathAction::ProcessingTime),
+        );
+        assert!(app.pending_processing_time.is_none());
+        assert!(!app.controller.processing_time_needs_poll());
+        assert_eq!(
+            app.processing_time_dialog.as_ref().unwrap().estimate,
+            Ok(scoped)
+        );
+        assert_eq!(app.controller.outcome().unwrap().stamp, stamp);
+        assert!(!app.controller.run_needs_poll());
     }
 
     #[test]
