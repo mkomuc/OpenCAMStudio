@@ -29,6 +29,29 @@ fn operation_key(op: &Operation) -> &'static str {
     }
 }
 
+fn option_operation_key(op: &Operation, name: &str) -> &'static str {
+    // Machining Type also applies when the wizard still holds the 3-axis template.
+    if name == "machiningType" && matches!(op, Operation::Adaptive(_)) {
+        "3D Adaptive Clearing"
+    } else {
+        operation_key(op)
+    }
+}
+
+fn numeric_operation_key(op: &Operation, field: Field) -> &'static str {
+    if matches!(op, Operation::Adaptive(_))
+        && (operation_tabs::field_tab(field) == OperationTab::Linking
+            || matches!(
+                field,
+                Field::RampFeed | Field::LeadInFeed | Field::LeadOutFeed
+            ))
+    {
+        "3D Adaptive Clearing"
+    } else {
+        operation_key(op)
+    }
+}
+
 impl App {
     fn parameter_default_key(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
@@ -42,25 +65,41 @@ impl App {
         Some(name)
     }
 
-    pub(super) fn user_default_source(&self, op: &Operation, name: &str) -> Option<&str> {
+    fn user_default_source(&self, kind: &str, name: &str) -> Option<&str> {
         self.settings
             .parameter_defaults
-            .get(operation_key(op))?
+            .get(kind)?
             .get(name)
             .map(String::as_str)
     }
 
     pub(super) fn user_option_default_source(&self, op: &Operation, name: &str) -> Option<&str> {
-        self.user_default_source(op, &format!("option.{name}"))
+        let key = format!("option.{name}");
+        let read = |kind| {
+            self.settings
+                .parameter_defaults
+                .get(kind)?
+                .get(&key)
+                .map(String::as_str)
+        };
+        read(option_operation_key(op, name)).or_else(|| {
+            // Earlier rotary roughing drafts saved Machining Type under the displayed mode name.
+            if name == "machiningType" && matches!(op, Operation::Adaptive(_)) {
+                read("Rotary Roughing")
+            } else {
+                None
+            }
+        })
     }
 
     fn user_parameter_default(&self, field: Field) -> Option<String> {
         let op = self.parameter_operation()?;
-        if let Some(source) = self.user_default_source(op, &self.parameter_default_key(field)?) {
+        let kind = numeric_operation_key(op, field);
+        if let Some(source) = self.user_default_source(kind, &self.parameter_default_key(field)?) {
             return Some(source.into());
         }
         if field == Field::HelixDiameter {
-            let radius = self.user_default_source(op, "plungeA.Helix")?;
+            let radius = self.user_default_source(kind, "plungeA.Helix")?;
             let radius = radius.trim();
             return Some(if let Some(expression) = radius.strip_prefix('=') {
                 format!("=({expression}) * 2")
@@ -108,6 +147,21 @@ impl App {
         let kind = AppController::operation_kind(op);
         let mut template = self.controller.system_operation_template(kind);
         Self::seed_programmed_parameter_defaults(&mut template);
+        if matches!(field, Field::RotarySurface(_)) {
+            let rotary = op.rotary_surface()?;
+            template.set_rotary_surface(true);
+            if rotary.axial_limits.is_some() {
+                template.rotary_surface_mut()?.axial_limits =
+                    Some(self.rotary_default_axial_limits());
+            }
+            if let (Operation::Parallel(current), Operation::Parallel(system)) = (op, &mut template)
+            {
+                if current.params.rotary?.angular_limits.is_some() {
+                    system.params.rotary.as_mut()?.angular_limits =
+                        Some(cam_model::RotaryFinishing::DEFAULT_ANGULAR_LIMITS);
+                }
+            }
+        }
         if is_clear_field(field) {
             if let Operation::Carve(carve) = &mut template {
                 carve.clear = Some(CarveClearing {
@@ -202,7 +256,7 @@ impl App {
             .filter(|_| option.allows(&option.source))
         {
             self.save_default_source(
-                operation_key(op),
+                option_operation_key(op, option.spec.name),
                 format!("option.{}", option.spec.name),
                 option.source.clone(),
                 save,
@@ -264,7 +318,12 @@ impl App {
         if self.field_invalid(field) || self.parameter_display_result(field).is_err() {
             return;
         }
-        self.save_default_source(operation_key(op), name, source.trim().to_owned(), save);
+        self.save_default_source(
+            numeric_operation_key(op, field),
+            name,
+            source.trim().to_owned(),
+            save,
+        );
     }
 
     fn save_default_source(
@@ -414,6 +473,62 @@ impl App {
 mod tests {
     use super::*;
     use crate::config::tests::Scratch;
+
+    #[test]
+    fn rotary_numbers_share_formula_and_default_actions() {
+        use rotary_view::{Action as RotaryAction, SurfaceNumber::*};
+        let (mut app, _) = App::new();
+        app.controller = AppController::new(crate::default_machine());
+        app.settings.parameter_defaults.clear();
+        app.cad_pending_kind = Some(OpKind::Parallel);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Parallel, 1));
+        app.rotary_action(RotaryAction::Surface);
+        app.rotary_action(RotaryAction::AxialLimits(true));
+        app.rotary_action(RotaryAction::AngularLimits(true));
+        for number in [Offset, Front, Back, AngularStepover, StartAngle, EndAngle] {
+            let field = Field::RotarySurface(number);
+            assert!(app.system_parameter_default(field).is_some(), "{number:?}");
+            let _ = app.update(Message::OpenParameterMenu(field));
+            assert!(app.parameter_menu_overlay().is_some(), "{number:?}");
+        }
+
+        let start = Field::RotarySurface(StartAngle);
+        let end = Field::RotarySurface(EndAngle);
+        let source = "=rotaryStartAngle + max(10; 20)";
+        let _ = app.update(Message::FieldChanged(start, "=350".into()));
+        let _ = app.update(Message::FieldChanged(end, source.into()));
+        assert_eq!(app.parsed_field_value(end), Ok(370.));
+        let scratch = Scratch::new("rotary-number-defaults");
+        let path = scratch.file("settings.json");
+        app.save_parameter_default(end, |app, settings| {
+            app.save_preferences_to(settings, &path)
+        });
+        assert_eq!(app.user_parameter_default(end).as_deref(), Some(source));
+
+        let _ = app.update(Message::FieldChanged(end, "=rotaryStartAngle".into()));
+        assert!(app.field_invalid(start) && app.field_invalid(end));
+        let _ = app.update(Message::OpenParameterMenu(end));
+        let _ = app.update(Message::ParameterMenuAction(Action::ResetUser));
+        let mut operation = app.operation_draft.clone().unwrap();
+        app.apply_parameter_sources(&mut operation).unwrap();
+        let reloaded: Operation =
+            serde_json::from_slice(&serde_json::to_vec(&operation).unwrap()).unwrap();
+        assert_eq!(
+            EndAngle.parameter().expression(&reloaded),
+            Some(&source[1..])
+        );
+        assert_eq!(EndAngle.parameter().value(&reloaded), Some(370.));
+
+        app.cad_pending_kind = Some(OpKind::Adaptive);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
+        app.fields.clear();
+        app.rotary_action(RotaryAction::Surface);
+        let inner = Field::RotarySurface(InnerRadius);
+        let _ = app.update(Message::FieldChanged(inner, "5".into()));
+        let _ = app.update(Message::OpenParameterMenu(inner));
+        let _ = app.update(Message::ParameterMenuAction(Action::ResetSystem));
+        assert_eq!(app.parsed_field_value(inner), Ok(0.));
+    }
 
     #[test]
     fn pocket_helix_resets_to_the_system_taper_and_clearance() {

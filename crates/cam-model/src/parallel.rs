@@ -71,6 +71,7 @@ impl std::fmt::Display for ScallopOrder {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ParallelParams {
+    pub rotary: Option<crate::RotaryFinishing>,
     /// Generate inward surface-distance contours instead of parallel rows.
     pub scallop: bool,
     /// Pass order measured from the sampled machining boundaries.
@@ -109,6 +110,7 @@ impl ParallelParams {
 impl Default for ParallelParams {
     fn default() -> Self {
         Self {
+            rotary: None,
             scallop: false,
             scallop_order: ScallopOrder::OutsideIn,
             scallop_start: None,

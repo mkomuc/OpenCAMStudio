@@ -39,6 +39,29 @@ pub(crate) struct StockSimulationCache {
     rotary: cam_sim::RotarySimulationCache,
     mesh: cam_sim::StockMeshCache,
     previous: Option<(String, Heightfield)>,
+    defined: Option<(String, Heightfield)>,
+    #[cfg(feature = "gui")]
+    pub(super) source: Option<JobStamp>,
+}
+
+#[cfg(feature = "gui")]
+impl StockSimulationCache {
+    pub(super) fn seed_playback(&mut self, source: &JobStamp, verification: &Mutex<Self>) {
+        if self.source.as_ref() == Some(source) {
+            return;
+        }
+        // The verification lane may already be processing another setup.
+        // Playback can replay from raw stock when no matching seed is available.
+        if let Ok(verified) = verification.try_lock() {
+            if verified.source.as_ref() == Some(source) {
+                self.current.clone_from(&verified.current);
+                self.rotary.clone_from(&verified.rotary);
+                self.previous.clone_from(&verified.previous);
+                self.defined.clone_from(&verified.defined);
+            }
+        }
+        self.source = Some(source.clone());
+    }
 }
 
 #[derive(Default)]
@@ -137,7 +160,7 @@ impl JobInputs {
                     "The first setup cannot inherit previous stock.",
                 ));
             }
-            Some(self.previous_stock(resolution, cancel, cache, progress)?)
+            Some(self.playback_or_previous_stock(resolution, cancel, cache, progress)?)
         } else {
             self.defined_round_stock(resolution, cancel)?
         };
@@ -236,34 +259,16 @@ impl JobInputs {
             .with_code(DiagnosticCode::InvalidInput)
             .for_setup(self.document.setup().id));
         }
-        self.document
-            .round_stock_geometry(self.document.setup())
-            .map_err(Diagnostic::error)?;
         let (min, max) = (self.min, self.max);
         if min[0] >= max[0] || min[1] >= max[1] {
+            self.document
+                .round_stock_geometry(self.document.setup())
+                .map_err(Diagnostic::error)?;
             return Ok(StockSimulation::default());
         }
         let resolution = self
             .preview_resolution
             .unwrap_or_else(|| self.stock_resolution(program));
-        let round = self.defined_round_stock(resolution, cancel)?;
-        let assets: Vec<_> = self
-            .document
-            .geometry
-            .assets
-            .iter()
-            .map(|a| (a.id, a.revision, &a.source_fingerprint))
-            .collect();
-        let round_key = serde_json::to_string(&(
-            self.document.setup().stock,
-            self.min,
-            self.max,
-            resolution,
-            &self.document.setup().frame,
-            &self.document.geometry.instances,
-            assets,
-        ))
-        .unwrap();
         let key = self.previous_stock_key(resolution);
         if let Some(key) = &key {
             if simulation
@@ -271,7 +276,7 @@ impl JobInputs {
                 .as_ref()
                 .is_none_or(|(saved, _)| saved != key)
             {
-                let field = self.previous_stock(resolution, cancel, cache, progress)?;
+                let field = self.playback_or_previous_stock(resolution, cancel, cache, progress)?;
                 if cancel.is_cancelled() {
                     return Ok(StockSimulation::default());
                 }
@@ -280,11 +285,47 @@ impl JobInputs {
         } else {
             simulation.previous = None;
         }
+        if matches!(
+            self.document.setup().stock,
+            cam_model::Stock::FixedRound { .. }
+                | cam_model::Stock::RelativeRound { .. }
+                | cam_model::Stock::FromSolid { .. }
+        ) {
+            let assets: Vec<_> = self
+                .document
+                .geometry
+                .assets
+                .iter()
+                .map(|a| (a.id, a.revision, &a.source_fingerprint))
+                .collect();
+            let key = serde_json::to_string(&(
+                self.document.setup().stock,
+                self.min,
+                self.max,
+                resolution,
+                &self.document.setup().frame,
+                &self.document.setup().model_instances,
+                &self.document.geometry.instances,
+                assets,
+            ))
+            .unwrap();
+            if simulation
+                .defined
+                .as_ref()
+                .is_none_or(|(saved, _)| saved != &key)
+            {
+                simulation.defined = self
+                    .defined_round_stock(resolution, cancel)?
+                    .map(|field| (key, field));
+            }
+        } else {
+            simulation.defined = None;
+        }
         let initial = key
             .as_ref()
             .and(simulation.previous.as_ref())
-            .map(|(k, f)| (k.as_str(), f))
-            .or_else(|| round.as_ref().map(|f| (round_key.as_str(), f)));
+            .or(simulation.defined.as_ref())
+            .map(|(k, f)| (k.as_str(), f));
         // Setup selection shows the input blank, while operation selection and
         // playback show the material remaining after the destination's cuts.
         let inherited = self.document.setup().stock == cam_model::Stock::PreviousSetup;
@@ -375,6 +416,10 @@ impl JobInputs {
             // This lane consumes geometry and contacts. Force analysis traverses
             // separately with volume accounting enabled in cam-sim.
             rotary.set_volume_tracking(false);
+            rotary.set_reference_frame(
+                self.preview_rotary_frame
+                    .filter(|_| self.preview_program.is_some()),
+            );
             return rotary
                 .simulate_controlled(
                     program,
@@ -388,7 +433,14 @@ impl JobInputs {
                     initial,
                     self.stock_force_surfaces,
                     &|| cancel.is_cancelled(),
-                    |done, total| progress.set(JobPhase::Verification, done, total, None),
+                    |done, total| {
+                        let operation = program
+                            .steps()
+                            .get(done)
+                            .and_then(cam_cldata::Step::tag)
+                            .map(|tag| tag.op_id);
+                        progress.set(JobPhase::Verification, done, total, operation);
+                    },
                 )
                 .map_err(Diagnostic::error);
         }
@@ -441,6 +493,7 @@ impl JobInputs {
                 self.document
                     .operation_is_included(self.document.setup().id, op.id())
                     && (op.rotary_wrap().is_some()
+                        || op.rotary_surface().is_some()
                         || self.document.rotary_indexes.contains_key(&op.id()))
             })
     }
@@ -681,6 +734,25 @@ impl JobInputs {
         ))
         .expect("stock dependencies serialize");
         Some(cam_model::GeometryAsset::fingerprint_source(&bytes))
+    }
+
+    fn playback_or_previous_stock(
+        &self,
+        resolution: f64,
+        cancel: &CancelToken,
+        cache: &mut OperationCache,
+        progress: &Progress,
+    ) -> Result<Heightfield, Diagnostic> {
+        if let Some((field, floor)) = self
+            .preview_initial_stock
+            .as_ref()
+            .and_then(|stock| stock.restore().ok())
+        {
+            if floor == self.min[2] && field.matches_grid(self.min, self.max, resolution) {
+                return Ok(field);
+            }
+        }
+        self.previous_stock(resolution, cancel, cache, progress)
     }
 
     /// Generate only the linked predecessor chain. A separately defined blank

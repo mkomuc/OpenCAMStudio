@@ -60,6 +60,7 @@ pub fn build_job(
     tool_change_height: f64,
     cancel: &CancelToken,
 ) -> JobResult {
+    let mut rotary_blank = None;
     build_job_with_compute(
         doc,
         spindle_rpm,
@@ -68,7 +69,21 @@ pub fn build_job(
         tool_change_height,
         cancel,
         |op, env, token, stock_to_leave, geometry, heights| {
-            compute_with_stock(op, env, token, stock_to_leave, geometry, heights)
+            if op.rotary_surface().is_some() {
+                let blank =
+                    rotary_blank.get_or_insert_with(|| crate::rotary_surface::Blank::resolve(doc));
+                crate::rotary_surface::compute(
+                    op,
+                    env,
+                    token,
+                    stock_to_leave,
+                    geometry,
+                    blank,
+                    heights,
+                )
+            } else {
+                compute_with_stock(op, env, token, stock_to_leave, geometry, heights)
+            }
         },
     )
 }
@@ -126,6 +141,7 @@ pub fn build_job_cached_with_preview(
     cache.reset_stats();
     let progress = std::cell::RefCell::new(&mut progress);
     let active_auto = std::cell::Cell::new(false);
+    let mut rotary_blank = None;
     build_job_with_compute_and_progress(
         request.document,
         request.spindle_rpm,
@@ -142,6 +158,17 @@ pub fn build_job_cached_with_preview(
                 .bindings
                 .get(&op.id())
                 .map(|binding| geometry.binding_fingerprint(binding));
+            let rotary_blank = op.rotary_surface().map(|_| {
+                &*rotary_blank
+                    .get_or_insert_with(|| crate::rotary_surface::Blank::resolve(request.document))
+            });
+            if let Some(blank) = rotary_blank {
+                geometry_fingerprint = Some(format!(
+                    "{}:rotary-surface:{}:{blank:?}",
+                    geometry_fingerprint.unwrap_or_default(),
+                    crate::ROTARY_SURFACE_REVISION,
+                ));
+            }
             if let Some(index) = request
                 .document
                 .rotary_indexes
@@ -209,26 +236,39 @@ pub fn build_job_cached_with_preview(
                     if !automatic || !active_auto.replace(true) {
                         progress.borrow_mut()(CalculationProgress::Started(op.id()));
                     }
-                    let result = compute_with_stock_and_preview(
-                        op,
-                        env,
-                        token,
-                        stock_to_leave,
-                        geometry,
-                        heights,
-                        &mut |region| {
-                            let Some(preview) = preview.as_deref_mut() else {
-                                return;
-                            };
-                            if let Some(index) = request.document.rotary_indexes.get(&op.id()) {
-                                if let Ok(indexed) = crate::index_program(region, index, token) {
-                                    preview(&indexed);
+                    let result = if let Some(blank) = rotary_blank {
+                        crate::rotary_surface::compute(
+                            op,
+                            env,
+                            token,
+                            stock_to_leave,
+                            geometry,
+                            blank,
+                            heights,
+                        )
+                    } else {
+                        compute_with_stock_and_preview(
+                            op,
+                            env,
+                            token,
+                            stock_to_leave,
+                            geometry,
+                            heights,
+                            &mut |region| {
+                                let Some(preview) = preview.as_deref_mut() else {
+                                    return;
+                                };
+                                if let Some(index) = request.document.rotary_indexes.get(&op.id()) {
+                                    if let Ok(indexed) = crate::index_program(region, index, token)
+                                    {
+                                        preview(&indexed);
+                                    }
+                                } else {
+                                    preview(region);
                                 }
-                            } else {
-                                preview(region);
-                            }
-                        },
-                    );
+                            },
+                        )
+                    };
                     if !automatic {
                         progress.borrow_mut()(CalculationProgress::Finished {
                             operation: op.id(),
@@ -392,63 +432,61 @@ fn build_job_with_compute_and_progress(
             completion: JobCompletion::Failed,
         };
     }
-    let mut rotary_axes = std::collections::HashMap::new();
+    let mut rotary_line = None;
+    let mut blank = None;
     for operation in setup
         .operations
         .iter()
         .filter(|op| doc.operation_is_included(setup.id, op.id()))
     {
-        if let Some(index) = doc.rotary_indexes.get(&operation.id()) {
-            let reason = index
-                .validate()
-                .err()
-                .or_else(|| {
-                    operation
-                        .rotary_wrap()
-                        .is_some()
-                        .then(|| "An operation cannot be both indexed and wrapped".to_string())
-                })
-                .or_else(|| {
-                    let entry = (
-                        index.axis,
-                        match index.axis {
-                            cam_model::RotaryAxis::A => [index.center[1], index.center[2]],
-                            cam_model::RotaryAxis::B => [index.center[0], index.center[2]],
-                        },
+        let line = (|| -> Result<Option<_>, String> {
+            if let Some(index) = doc.rotary_indexes.get(&operation.id()) {
+                if operation.rotary_wrap().is_some() || operation.rotary_surface().is_some() {
+                    return Err("An operation cannot combine indexing with rotary cutting".into());
+                }
+                index.validate()?;
+                Ok(Some((index.axis, index.center)))
+            } else if let Some(wrap) = operation.rotary_wrap() {
+                wrap.validate()?;
+                Ok(Some((wrap.axis, wrap.center)))
+            } else if operation.rotary_surface().is_some() {
+                let blank = blank
+                    .get_or_insert_with(|| crate::rotary_surface::Blank::resolve(doc))
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                Ok(Some((blank.axis, blank.center)))
+            } else {
+                Ok(None)
+            }
+        })()
+        .and_then(|line| {
+            if let Some((axis, center)) = line {
+                let across = if axis == cam_model::RotaryAxis::A {
+                    1
+                } else {
+                    0
+                };
+                let position = (axis, center[across], center[2]);
+                let previous = rotary_line.replace(position);
+                if previous.is_some_and(|(a, x, z)| {
+                    a != axis || (x - position.1).hypot(z - position.2) > 1e-6
+                }) {
+                    return Err(
+                        "Rotary operations in a setup must share one physical axis and centre"
+                            .into(),
                     );
-                    rotary_axes.insert(0, entry).and_then(|old| {
-                        (old.0 != entry.0
-                            || old.1.iter().zip(entry.1).any(|(a, b)| (a - b).abs() > 1e-6))
-                        .then(|| {
-                            "Indexed and wrapped operations must share one rotary axis and centre"
-                                .to_string()
-                        })
-                    })
-                });
-            if let Some(reason) = reason {
-                return JobResult {
-                    completion: JobCompletion::Failed,
-                    diagnostics: vec![Diagnostic::error(reason).for_op(operation.id())],
-                    ..Default::default()
-                };
+                }
             }
-        }
-        if let Some(wrap) = operation.rotary_wrap() {
-            let reason=wrap.validate().err().or_else(|| {
-                let entry=(wrap.axis,match wrap.axis {cam_model::RotaryAxis::A=>[wrap.center[1],wrap.center[2]],cam_model::RotaryAxis::B=>[wrap.center[0],wrap.center[2]]});
-                rotary_axes.insert(0,entry).and_then(|old| {
-                    (old.0!=entry.0 || old.1.iter().zip(entry.1).any(|(a,b)|(a-b).abs()>1e-6)).then(||"Wrapped operations in a setup must share one physical rotary axis and centre".to_string())
-                })
-            });
-            if let Some(reason) = reason {
-                return JobResult {
-                    completion: JobCompletion::Failed,
-                    diagnostics: vec![Diagnostic::error(reason)
-                        .for_op(operation.id())
-                        .for_setup(setup.id)],
-                    ..Default::default()
-                };
-            }
+            Ok(())
+        });
+        if let Err(reason) = line {
+            return JobResult {
+                completion: JobCompletion::Failed,
+                diagnostics: vec![Diagnostic::error(reason)
+                    .for_op(operation.id())
+                    .for_setup(setup.id)],
+                ..Default::default()
+            };
         }
     }
 
@@ -544,6 +582,7 @@ fn build_job_with_compute_and_progress(
         };
         let index = doc.rotary_indexes.get(&operation.id());
         let automatic = index.filter(|index| index.uses_automatic_cad());
+        let rotary_surface = operation.rotary_surface().is_some();
         let indexed_geometry = index
             .filter(|index| !index.uses_automatic_cad())
             .map(|index| index.geometry(&doc.geometry));
@@ -558,6 +597,10 @@ fn build_job_with_compute_and_progress(
             .get(&operation.id())
             .filter(|_| automatic.is_none())
             .map(|settings| settings.resolve(doc, operation));
+        let configured_cutting = configured
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|heights| heights.cutting());
         if let Some(Ok(heights)) = configured {
             env.heights = heights.safety();
         }
@@ -645,14 +688,20 @@ fn build_job_with_compute_and_progress(
                             diagnostics: vec![Diagnostic::error("Linked CAD geometry has no matching resolved snapshot; resolve it before planning").with_code(crate::DiagnosticCode::GeometryUnresolved)],
                             ..Default::default()
                         }
+                    } else if rotary_surface {
+                        compute(
+                            operation,
+                            &env,
+                            cancel,
+                            stock_to_leave,
+                            operation_geometry,
+                            configured_cutting,
+                        )
                     } else {
                         compute_at_heights(
                             operation,
                             &env,
-                            configured
-                                .as_ref()
-                                .and_then(|r| r.as_ref().ok())
-                                .map_or(binding.effective_heights(), |h| h.cutting()),
+                            configured_cutting.unwrap_or_else(|| binding.effective_heights()),
                             cancel,
                             ComputeContext {
                                 stock_to_leave,
@@ -664,6 +713,15 @@ fn build_job_with_compute_and_progress(
                     }
                 }
             }
+        } else if rotary_surface {
+            compute(
+                operation,
+                &env,
+                cancel,
+                stock_to_leave,
+                operation_geometry,
+                configured_cutting,
+            )
         } else if let Some(Ok(heights)) = configured {
             compute_at_heights(
                 operation,
@@ -700,7 +758,7 @@ fn build_job_with_compute_and_progress(
                 None,
             )
         };
-        if let Some(Ok(heights)) = configured {
+        if let Some(Ok(heights)) = configured.filter(|_| !rotary_surface) {
             apply_operation_approach(&mut result.program, heights, env.heights.retract, operation);
         }
         let failed = result.has_errors();
@@ -733,10 +791,18 @@ fn build_job_with_compute_and_progress(
         } else {
             spindle_rpm
         };
+        let clearance = if rotary_surface {
+            let clearance = first_position(&result.program).map_or(env.heights.clearance, |p| p.z);
+            travel_height = travel_height.max(clearance);
+            clearance
+        } else {
+            env.heights.clearance
+        };
         let seed = Planned {
             op_id: operation.id(),
-            clearance: env.heights.clearance,
-            wrapped: operation.rotary_wrap().is_some(),
+            clearance,
+            wrapped: rotary_surface || operation.rotary_wrap().is_some(),
+            rotary_surface,
             tool: operation.tools()[0],
             rpm,
             cooling: operation.cooling(),
@@ -1659,6 +1725,7 @@ struct Planned {
     op_id: u32,
     clearance: f64,
     wrapped: bool,
+    rotary_surface: bool,
     fragment: Program,
     indexed_fragments: Vec<IndexedFragment>,
     tool: u32,
@@ -1705,6 +1772,7 @@ struct EmitState {
     current_datum: u32,
     last_clearance: Option<f64>,
     last_wrapped: bool,
+    native_winding: bool,
 }
 
 impl EmitState {
@@ -1718,6 +1786,7 @@ impl EmitState {
             current_datum: 1,
             last_clearance: None,
             last_wrapped: false,
+            native_winding: false,
         }
     }
 }
@@ -1795,7 +1864,9 @@ fn emit_instance(
     } else {
         adjacent_clearance
     };
-    // All cutting blocks of an indexed fragment carry the same absolute angle.
+    // Keep consecutive native rotary operations on the same winding. Otherwise
+    // a roughing spiral could unwind hundreds of complete turns at clearance.
+    let mut rotary_shift = 0.;
     if let Some(Step::Rotary {
         angle,
         axis,
@@ -1807,19 +1878,21 @@ fn emit_instance(
         .iter()
         .find(|s| matches!(s, Step::Rotary { .. }))
     {
-        let previous_angle = program
-            .steps()
-            .iter()
-            .rev()
-            .find_map(|s| {
-                if let Step::Rotary { angle, .. } = s {
-                    Some(*angle)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0.);
-        if (*angle - previous_angle).abs() > 1e-9 {
+        let previous_angle = program.steps().iter().rev().find_map(|s| {
+            if let Step::Rotary { angle, .. } = s {
+                Some(*angle)
+            } else {
+                None
+            }
+        });
+        if let Some(previous_angle) =
+            previous_angle.filter(|_| (pl.rotary_surface || st.native_winding) && !datum_changing)
+        {
+            rotary_shift = ((previous_angle - angle) / 360.).round() * 360.;
+        }
+        let angle = angle + rotary_shift;
+        let previous_angle = previous_angle.unwrap_or(0.);
+        if (angle - previous_angle).abs() > 1e-9 {
             retract_for_travel(program, index_height, pl.op_id);
             if last_position(program).is_none() {
                 if let Some(start) = first_position(&pl.fragment) {
@@ -1830,10 +1903,10 @@ fn emit_instance(
                 }
             }
             if let Some(to) = rotary_start(program, pl) {
-                let length = (*angle - previous_angle).to_radians().abs() * (to.z - center.z).abs();
+                let length = (angle - previous_angle).to_radians().abs() * (to.z - center.z).abs();
                 program.push(Step::Rotary {
                     to,
-                    angle: *angle,
+                    angle,
                     axis: *axis,
                     center: *center,
                     feed: None,
@@ -1843,8 +1916,8 @@ fn emit_instance(
             }
         }
     }
-    // Ordinary machining resumes at rotary zero, with the cutter lifted before
-    // indexing. Retain the full turn count rather than choosing a shortest path.
+    // Ordinary machining resumes at the rotary zero orientation. Native rotary
+    // jobs can retain their winding, so the part only turns to the nearest zero.
     if !pl.fragment.has_rotary_motion() {
         if let Some(Step::Rotary {
             angle,
@@ -1858,13 +1931,18 @@ fn emit_instance(
             .find(|s| matches!(s, Step::Rotary { .. }))
         {
             let (angle, axis, center) = (*angle, *axis, *center);
-            if angle.abs() > 1e-9 {
+            let zero = if st.native_winding && !datum_changing {
+                (angle / 360.).round() * 360.
+            } else {
+                0.
+            };
+            if (angle - zero).abs() > 1e-9 {
                 retract_for_travel(program, index_height, pl.op_id);
                 if let Some(to) = rotary_start(program, pl) {
-                    let length = angle.to_radians().abs() * (to.z - center.z).abs();
+                    let length = (angle - zero).to_radians().abs() * (to.z - center.z).abs();
                     program.push(Step::Rotary {
                         to,
-                        angle: 0.,
+                        angle: zero,
                         axis,
                         center,
                         feed: None,
@@ -1932,6 +2010,7 @@ fn emit_instance(
         } = step
         {
             if *length == 0. {
+                let angle = angle + rotary_shift;
                 let previous_angle = program
                     .steps()
                     .iter()
@@ -1942,7 +2021,7 @@ fn emit_instance(
                     })
                     .unwrap_or(0.);
                 let previous = last_position(program).unwrap_or(*to);
-                let rotation = (*angle - previous_angle).to_radians()
+                let rotation = (angle - previous_angle).to_radians()
                     * ((previous.z + to.z) * 0.5 - center.z).abs();
                 let length = (to.x - previous.x)
                     .hypot(to.y - previous.y)
@@ -1950,7 +2029,7 @@ fn emit_instance(
                     .hypot(rotation);
                 program.push(Step::Rotary {
                     to: *to,
-                    angle: *angle,
+                    angle,
                     axis: *axis,
                     center: *center,
                     feed: None,
@@ -1976,7 +2055,11 @@ fn emit_instance(
                 program.push(Step::Coolant(coolant));
             }
         } else {
-            program.push(step.clone());
+            let mut step = step.clone();
+            if let Step::Rotary { angle, .. } = &mut step {
+                *angle += rotary_shift;
+            }
+            program.push(step);
         }
     }
     if coolant != Coolant::Off {
@@ -1984,6 +2067,7 @@ fn emit_instance(
     }
     st.last_clearance = Some(clearance);
     st.last_wrapped = pl.wrapped;
+    st.native_winding = pl.rotary_surface || (st.native_winding && !datum_changing);
     if let Some(t) = pl.ends_with {
         st.current_tool = Some(t);
     }
@@ -4242,6 +4326,7 @@ mod tests {
                 op_id: 1,
                 clearance: 5.,
                 wrapped: false,
+                rotary_surface: false,
                 fragment,
                 indexed_fragments: Vec::new(),
                 tool: 1,

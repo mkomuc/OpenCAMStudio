@@ -184,6 +184,7 @@ impl SimulationPlayer {
             let full = self.timeline.prefix(self.timeline.duration);
             self.inputs.preview_resolution = Some(self.inputs.stock_resolution(&full));
             self.stock_position = self.position;
+            self.waiting_for_position = true;
             self.request_frame();
         } else if comparison_changed {
             if let Some(frame) = self.pending_frame.take() {

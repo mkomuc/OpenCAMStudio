@@ -1,5 +1,7 @@
 use super::*;
-use cam_model::{AutomaticRotaryIndex, RotaryMachiningOrder, RotaryWrap};
+use cam_model::{
+    AutomaticRotaryIndex, RotaryFinishStyle, RotaryMachiningOrder, RotaryRoughStyle, RotaryWrap,
+};
 
 pub(super) const INDEX_FACE_COLOR: cam_render::Color = [1.0, 0.48, 0.12, 1.0];
 
@@ -33,6 +35,64 @@ pub(super) enum Number {
     SurfaceZ,
     Seam,
     Tolerance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SurfaceNumber {
+    Offset,
+    Front,
+    Back,
+    AngularStepover,
+    StartAngle,
+    EndAngle,
+    InnerRadius,
+}
+
+impl SurfaceNumber {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Offset,
+        Self::Front,
+        Self::Back,
+        Self::AngularStepover,
+        Self::StartAngle,
+        Self::EndAngle,
+        Self::InnerRadius,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Offset => "Tool offset (mm)",
+            Self::Front => "Front limit (mm)",
+            Self::Back => "Back limit (mm)",
+            Self::AngularStepover => "Angular stepover (°)",
+            Self::StartAngle => "Start angle (°)",
+            Self::EndAngle => "End angle (°)",
+            Self::InnerRadius => "Inner radius (mm)",
+        }
+    }
+
+    pub(super) fn help(self) -> &'static str {
+        match self {
+            Self::Offset => "Shift the tool sideways from the rotary centerline.",
+            Self::Front | Self::Back => "Position along the rotary axis in setup coordinates. Swap the front and back limits to reverse axial machining.",
+            Self::AngularStepover => "Maximum rotary increment between axial Line passes.",
+            Self::StartAngle | Self::EndAngle => "Absolute rotary angle. The range can cross zero, for example 350° to 370°.",
+            Self::InnerRadius => "Smallest roughing radius, measured from the rotary axis. Zero lets the model set the innermost useful layer.",
+        }
+    }
+
+    pub(super) fn parameter(self) -> cam_model::OperationParameter {
+        use cam_model::OperationParameter as Parameter;
+        match self {
+            Self::Offset => Parameter::RotaryToolOffset,
+            Self::Front => Parameter::RotaryFrontLimit,
+            Self::Back => Parameter::RotaryBackLimit,
+            Self::AngularStepover => Parameter::RotaryAngularStepover,
+            Self::StartAngle => Parameter::RotaryStartAngle,
+            Self::EndAngle => Parameter::RotaryEndAngle,
+            Self::InnerRadius => Parameter::RotaryInnerRadius,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -233,6 +293,7 @@ pub(super) enum MachiningType {
     ThreeAxis,
     Indexed,
     Wrap,
+    RotarySurface,
 }
 impl MachiningType {
     fn icon(self) -> Element<'static, Self> {
@@ -240,6 +301,7 @@ impl MachiningType {
             Self::ThreeAxis => include_bytes!("../assets/icons/machining/three_axis.svg"),
             Self::Indexed => include_bytes!("../assets/icons/machining/indexed.svg"),
             Self::Wrap => include_bytes!("../assets/icons/machining/wrapped.svg"),
+            Self::RotarySurface => include_bytes!("../assets/icons/machining/wrapped.svg"),
         };
         iced::widget::svg(iced::widget::svg::Handle::from_memory(bytes))
             .width(Length::Fixed(22.))
@@ -253,6 +315,7 @@ impl std::fmt::Display for MachiningType {
             Self::ThreeAxis => "3-axis",
             Self::Indexed => "3+1 Indexed",
             Self::Wrap => "Wrap",
+            Self::RotarySurface => "4-axis Rotary",
         })
     }
 }
@@ -267,6 +330,11 @@ impl std::fmt::Display for IndexMode {
 }
 #[derive(Clone, Debug)]
 pub(super) enum Action {
+    Surface,
+    AxialLimits(bool),
+    AngularLimits(bool),
+    FinishStyle(RotaryFinishStyle),
+    RoughStyle(RotaryRoughStyle),
     Indexed(bool),
     IndexAxis(cam_model::RotaryAxis),
     IndexMode(IndexMode),
@@ -505,7 +573,9 @@ impl App {
         };
         let enabled = op.rotary_wrap().is_some();
         let indexed = self.rotary_index_draft.is_some();
-        let selected_mode = if enabled {
+        let selected_mode = if op.rotary_surface().is_some() {
+            MachiningType::RotarySurface
+        } else if enabled {
             MachiningType::Wrap
         } else if indexed {
             MachiningType::Indexed
@@ -515,6 +585,9 @@ impl App {
         let mut machining_types = vec![MachiningType::ThreeAxis, MachiningType::Indexed];
         if op.supports_rotary_wrap() {
             machining_types.push(MachiningType::Wrap);
+        }
+        if op.supports_rotary_surface() {
+            machining_types.push(MachiningType::RotarySurface);
         }
         let machining_type_picker = container(icon_picker::picker(
             iced::advanced::widget::Id::from("machining-type-menu"),
@@ -545,6 +618,36 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center)]
         .spacing(12);
+        if op.rotary_surface().is_some() {
+            let setup = self.controller.inspection_setup();
+            let axis = match &setup.stock {
+                cam_model::Stock::FixedRound { axis, .. }
+                | cam_model::Stock::RelativeRound { axis, .. } => match axis {
+                    Some(cam_model::StockAxis::Origin {
+                        origin_axis: cam_model::StockOriginAxis::X,
+                    }) => "A axis · setup X",
+                    Some(cam_model::StockAxis::Origin {
+                        origin_axis: cam_model::StockOriginAxis::Y,
+                    }) => "B axis · setup Y",
+                    Some(cam_model::StockAxis::Edge(_)) => "Axis from round stock edge",
+                    _ => "Align the round stock to setup X or Y.",
+                },
+                _ => "Select round stock for this setup.",
+            };
+            form = form.push(
+                row![
+                    label_help(
+                        "Rotary axis",
+                        "The round stock defines the rotary axis and center.",
+                        self.tooltips
+                    ),
+                    text(axis).size(12)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            return form.into();
+        }
         if let Some(index) = &self.rotary_index_draft {
             use cam_model::RotaryAxis;
 
@@ -775,8 +878,91 @@ impl App {
         .into()
     }
 
+    pub(super) fn rotary_default_axial_limits(&self) -> [f64; 2] {
+        let setup = self.controller.inspection_setup();
+        let doc = self.controller.document();
+        let axial_y =
+            doc.round_stock_geometry(setup)
+                .ok()
+                .flatten()
+                .is_some_and(|(frame, _, _)| {
+                    let axis = setup
+                        .frame
+                        .to_setup_vector(frame.to_world_vector([0., 0., 1.]));
+                    axis[1].abs() > axis[0].abs()
+                });
+        let (lo, hi) = doc.height_model_bounds_for(setup);
+        let i = usize::from(axial_y);
+        let limits = [lo[i], hi[i]];
+        if cam_model::RotarySurface::validate_axial_limits(limits).is_ok() {
+            limits
+        } else {
+            [0., 1.]
+        }
+    }
+
     pub(super) fn rotary_action(&mut self, action: Action) {
         match action {
+            Action::Surface => {
+                if !self
+                    .parameter_operation()
+                    .is_some_and(|op| op.supports_rotary_surface() && op.rotary_surface().is_none())
+                {
+                    return;
+                }
+                self.rotary_index_draft = None;
+                self.rotary_pick = None;
+                self.edit_operation_draft(|op| op.set_rotary_surface(true));
+                self.refresh_operation_fields();
+                self.seed_user_rotary_surface_options();
+                self.seed_user_parameter_defaults(|_| true);
+            }
+            Action::AxialLimits(enabled) => {
+                let limits = enabled.then(|| self.rotary_default_axial_limits());
+                self.edit_operation_draft(|op| {
+                    if let Some(rotary) = op.rotary_surface_mut() {
+                        if rotary.axial_limits.is_some() != enabled {
+                            rotary.axial_limits = limits;
+                        }
+                    }
+                });
+                self.refresh_operation_fields();
+            }
+            Action::AngularLimits(enabled) => {
+                self.edit_operation_draft(|op| {
+                    if let Operation::Parallel(op) = op {
+                        if let Some(rotary) = &mut op.params.rotary {
+                            if rotary.style != RotaryFinishStyle::Spiral
+                                && rotary.angular_limits.is_some() != enabled
+                            {
+                                rotary.angular_limits = enabled
+                                    .then_some(cam_model::RotaryFinishing::DEFAULT_ANGULAR_LIMITS);
+                            }
+                        }
+                    }
+                });
+                self.refresh_operation_fields();
+            }
+            Action::FinishStyle(style) => {
+                self.edit_operation_draft(|op| {
+                    if let Operation::Parallel(op) = op {
+                        if let Some(rotary) = &mut op.params.rotary {
+                            rotary.style = style;
+                            if style == RotaryFinishStyle::Spiral {
+                                rotary.angular_limits = None;
+                            }
+                        }
+                    }
+                });
+                self.refresh_operation_fields();
+            }
+            Action::RoughStyle(style) => self.edit_operation_draft(|op| {
+                if let Operation::Adaptive(op) = op {
+                    if let Some(rotary) = &mut op.params.rotary {
+                        rotary.style = style;
+                    }
+                }
+            }),
             Action::Indexed(enabled) => {
                 if enabled {
                     let initializing = self.rotary_index_draft.is_none();
@@ -790,7 +976,11 @@ impl App {
                         index.center = wrap.center;
                     }
                     self.rotary_index_draft = Some(index);
-                    self.edit_operation_draft(|op| op.set_rotary_wrap(None));
+                    self.edit_operation_draft(|op| {
+                        op.set_rotary_wrap(None);
+                        op.set_rotary_surface(false);
+                    });
+                    self.refresh_operation_fields();
                     self.seed_rotary_index_values();
                     if initializing {
                         self.rotary_index_mode = IndexMode::Manual;
@@ -893,6 +1083,14 @@ impl App {
             Action::Enable(enabled) => {
                 self.rotary_index_draft = None;
                 self.rotary_index_mode = IndexMode::Manual;
+                if self
+                    .parameter_operation()
+                    .and_then(Operation::rotary_surface)
+                    .is_some()
+                {
+                    self.edit_operation_draft(|op| op.set_rotary_surface(false));
+                    self.refresh_operation_fields();
+                }
                 let current = self
                     .operation_draft
                     .as_ref()

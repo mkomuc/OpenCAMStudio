@@ -192,6 +192,20 @@ pub enum OperationParameter {
     SpiralStayDownDistance,
     #[serde(rename = "parallelStepover")]
     ParallelStepover,
+    #[serde(rename = "rotaryToolOffset")]
+    RotaryToolOffset,
+    #[serde(rename = "rotaryFrontLimit")]
+    RotaryFrontLimit,
+    #[serde(rename = "rotaryBackLimit")]
+    RotaryBackLimit,
+    #[serde(rename = "rotaryAngularStepover")]
+    RotaryAngularStepover,
+    #[serde(rename = "rotaryStartAngle")]
+    RotaryStartAngle,
+    #[serde(rename = "rotaryEndAngle")]
+    RotaryEndAngle,
+    #[serde(rename = "rotaryInnerRadius")]
+    RotaryInnerRadius,
     #[serde(rename = "parallelAngle")]
     ParallelAngle,
     #[serde(rename = "scallopSafeDistance")]
@@ -254,7 +268,7 @@ pub enum OperationParameter {
     StartY,
 }
 impl OperationParameter {
-    pub const ALL: [Self; 123] = [
+    pub const ALL: [Self; 130] = [
         Self::CuttingSpeed,
         Self::FeedPerTooth,
         Self::LiftHeight,
@@ -348,6 +362,13 @@ impl OperationParameter {
         Self::SpiralToSlope,
         Self::SpiralStayDownDistance,
         Self::ParallelStepover,
+        Self::RotaryToolOffset,
+        Self::RotaryFrontLimit,
+        Self::RotaryBackLimit,
+        Self::RotaryAngularStepover,
+        Self::RotaryStartAngle,
+        Self::RotaryEndAngle,
+        Self::RotaryInnerRadius,
         Self::ParallelAngle,
         Self::ScallopSafeDistance,
         Self::ScallopSmoothingTolerance,
@@ -474,6 +495,13 @@ impl OperationParameter {
             Self::SpiralToSlope => "spiralToSlope",
             Self::SpiralStayDownDistance => "spiralStayDownDistance",
             Self::ParallelStepover => "parallelStepover",
+            Self::RotaryToolOffset => "rotaryToolOffset",
+            Self::RotaryFrontLimit => "rotaryFrontLimit",
+            Self::RotaryBackLimit => "rotaryBackLimit",
+            Self::RotaryAngularStepover => "rotaryAngularStepover",
+            Self::RotaryStartAngle => "rotaryStartAngle",
+            Self::RotaryEndAngle => "rotaryEndAngle",
+            Self::RotaryInnerRadius => "rotaryInnerRadius",
             Self::ParallelAngle => "parallelAngle",
             Self::ScallopSafeDistance => "scallopSafeDistance",
             Self::ScallopSmoothingTolerance => "scallopSmoothingTolerance",
@@ -554,6 +582,24 @@ impl OperationParameter {
             });
         }
         match (op, self) {
+            (_, Self::RotaryToolOffset) => Some(op.rotary_surface()?.tool_offset),
+            (_, Self::RotaryFrontLimit | Self::RotaryBackLimit) => {
+                Some(op.rotary_surface()?.axial_limits?[usize::from(self == Self::RotaryBackLimit)])
+            }
+            (Operation::Parallel(p), Self::RotaryAngularStepover) => {
+                let rotary = p.params.rotary?;
+                (rotary.style == crate::RotaryFinishStyle::Line).then_some(rotary.angular_stepover)
+            }
+            (Operation::Parallel(p), Self::RotaryStartAngle | Self::RotaryEndAngle) => {
+                let rotary = p.params.rotary?;
+                if rotary.style == crate::RotaryFinishStyle::Spiral {
+                    return None;
+                }
+                Some(rotary.angular_limits?[usize::from(self == Self::RotaryEndAngle)])
+            }
+            (Operation::Adaptive(p), Self::RotaryInnerRadius) => {
+                Some(p.params.rotary?.inner_radius.unwrap_or(0.))
+            }
             (_, Self::CuttingSpeed | Self::FeedPerTooth) => Some(0.),
             (Operation::Pocket(o), Self::LiftHeight) => Some(o.clear.lift_height),
             (Operation::Adaptive(o), Self::LeadInSize) => Some(o.params.lead_in_radius),
@@ -967,6 +1013,39 @@ impl OperationParameter {
             return;
         }
         match (op, self) {
+            (op, Self::RotaryToolOffset) => {
+                if let Some(surface) = op.rotary_surface_mut() {
+                    surface.tool_offset = value;
+                }
+            }
+            (op, Self::RotaryFrontLimit | Self::RotaryBackLimit) => {
+                if let Some(limits) = op
+                    .rotary_surface_mut()
+                    .and_then(|s| s.axial_limits.as_mut())
+                {
+                    limits[usize::from(self == Self::RotaryBackLimit)] = value;
+                }
+            }
+            (Operation::Parallel(p), Self::RotaryAngularStepover) => {
+                if let Some(rotary) = &mut p.params.rotary {
+                    rotary.angular_stepover = value;
+                }
+            }
+            (Operation::Parallel(p), Self::RotaryStartAngle | Self::RotaryEndAngle) => {
+                if let Some(limits) = p
+                    .params
+                    .rotary
+                    .as_mut()
+                    .and_then(|s| s.angular_limits.as_mut())
+                {
+                    limits[usize::from(self == Self::RotaryEndAngle)] = value;
+                }
+            }
+            (Operation::Adaptive(p), Self::RotaryInnerRadius) => {
+                if let Some(rotary) = &mut p.params.rotary {
+                    rotary.inner_radius = (value != 0.).then_some(value);
+                }
+            }
             (Operation::Profile(p), Self::RampClearance) => p.plunge.set_ramp_clearance(value),
             (Operation::Pocket(p), Self::RampClearance) => p.clear.plunge.set_ramp_clearance(value),
             (Operation::Carve(p), Self::RampClearance) => p.plunge.set_ramp_clearance(value),
@@ -1700,6 +1779,7 @@ impl OperationParameter {
             Self::SpiralStepdowns => !(0. ..=1000.).contains(&value),
             Self::SpiralFromSlope | Self::SpiralToSlope => !(0. ..=90.).contains(&value),
             Self::BoreAngle => value <= 0. || value >= 90.,
+            Self::RotaryAngularStepover => value <= 0. || value > 360.,
             Self::ProfileLeadInSweep | Self::ProfileLeadOutSweep => value <= 0. || value > 170.,
             Self::ProfileTaper => value <= -80. || value > 0.,
             Self::Overlap | Self::ClearOverlap => !(0. ..=99.).contains(&value),
@@ -1733,6 +1813,11 @@ impl OperationParameter {
             | Self::ChamferTop
             | Self::FaceOvershoot
             | Self::ParallelAngle
+            | Self::RotaryToolOffset
+            | Self::RotaryFrontLimit
+            | Self::RotaryBackLimit
+            | Self::RotaryStartAngle
+            | Self::RotaryEndAngle
             | Self::AdaptiveOffset
             | Self::ProfileFloorLeave
             | Self::BoreTaper
@@ -1885,7 +1970,10 @@ impl Operation {
                 |source| source.trim_start().starts_with('='),
             )
         };
-        use OperationParameter::{HelixDiameter, MinimumHelixDiameter, PlungeA};
+        use OperationParameter::{
+            HelixDiameter, MinimumHelixDiameter, PlungeA, RotaryBackLimit, RotaryEndAngle,
+            RotaryFrontLimit, RotaryStartAngle,
+        };
         if let Operation::Pocket(pocket) = self {
             if matches!(pocket.clear.plunge, Plunge::Helix { .. }) {
                 let has_source = |parameter: OperationParameter| {
@@ -2051,6 +2139,25 @@ impl Operation {
                             .into(),
                     ),
                 );
+            }
+        }
+        for (start, end, validate) in [
+            (
+                RotaryFrontLimit,
+                RotaryBackLimit,
+                crate::RotarySurface::validate_axial_limits as fn([f64; 2]) -> _,
+            ),
+            (
+                RotaryStartAngle,
+                RotaryEndAngle,
+                crate::RotaryFinishing::validate_angular_limits,
+            ),
+        ] {
+            if let (Some(Ok(a)), Some(Ok(b))) = (values.get(start.name()), values.get(end.name())) {
+                if let Err(reason) = validate([*a, *b]) {
+                    values.insert(start.name().into(), Err(reason.into()));
+                    values.insert(end.name().into(), Err(reason.into()));
+                }
             }
         }
         if !values.contains_key("feedPerTooth") {

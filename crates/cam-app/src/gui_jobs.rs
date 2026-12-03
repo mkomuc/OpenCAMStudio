@@ -1,5 +1,6 @@
 //! Background job presentation and output view.
 use super::*;
+use crate::controller::{PlaybackVerification, ProcessingTimeRequest};
 use iced::widget::column;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,18 +17,26 @@ impl App {
         use crate::JobPhase;
         use iced::widget::progress_bar;
 
-        let cancel = if self.controller.run_progress().is_some() {
+        let run_progress = self.controller.run_progress();
+        let timing_progress = self.controller.processing_time_progress();
+        let timing = run_progress.is_none() && timing_progress.is_some();
+        let cancel = if run_progress.is_some() {
             Message::CancelRun
+        } else if timing {
+            Message::CancelProcessingTime
         } else {
             Message::CancelOperationPreview
         };
-        let progress = self
-            .controller
-            .run_progress()
+        let has_preview = if run_progress.is_some() {
+            self.controller.run_preview().is_some()
+        } else {
+            self.running_operation_preview().is_some()
+        };
+        let progress = run_progress
+            .or(timing_progress)
             .or_else(|| self.operation_preview.progress())?;
-        let has_preview = self.controller.run_preview().is_some()
-            || self.operation_preview.running_preview().is_some();
         let label = match progress.phase {
+            _ if timing => "Preparing the processing time estimate…".into(),
             JobPhase::Queued => "Waiting to calculate…".into(),
             JobPhase::GeometryResolution => "Resolving machining geometry…".into(),
             JobPhase::Generation => {
@@ -41,15 +50,20 @@ impl App {
                 };
                 format!("Calculating toolpaths{operation}{preview}…")
             }
-            JobPhase::Verification if progress.total > 0 => format!(
-                "Verifying toolpaths{} · {:.0}%",
-                if has_preview {
+            JobPhase::Verification if progress.total > 0 => {
+                let operation = progress
+                    .operation
+                    .and_then(|id| self.controller.operation(id))
+                    .map_or("toolpaths", op_kind);
+                let preview = if has_preview {
                     " · preview is unverified"
                 } else {
                     ""
-                },
-                (progress.completed as f64 / progress.total as f64).clamp(0.0, 1.0) * 100.0
-            ),
+                };
+                let percent =
+                    (progress.completed as f64 / progress.total as f64).clamp(0.0, 1.0) * 100.0;
+                format!("Verifying {operation}{preview} · {percent:.1}%")
+            }
             JobPhase::Verification if has_preview => {
                 "Verifying toolpaths · preview is unverified…".into()
             }
@@ -123,7 +137,6 @@ impl App {
         if self.controller.inspection_setup().operations.is_empty()
             && self.controller.inspection_setup().stock != cam_model::Stock::PreviousSetup
         {
-            self.controller.cancel_run();
             self.status = "No operations to run.".into();
             return;
         }
@@ -181,6 +194,39 @@ impl App {
             }
             _ => return iced::Task::none(),
         };
+        if action == ToolpathAction::ProcessingTime {
+            self.tree_menu = None;
+            self.open_op_menu = None;
+            self.pending_processing_time = None;
+            let label = match node {
+                TreeNode::Setup(id) => self
+                    .controller
+                    .setups()
+                    .iter()
+                    .find(|setup| setup.id == id)
+                    .map(|setup| format!("{} · setup #{id}", setup.name))
+                    .unwrap_or_else(|| format!("Setup #{id}")),
+                TreeNode::Operation(id) => format!("Operation #{id}"),
+                TreeNode::Pattern(id) => format!("Pattern #{id}"),
+                _ => unreachable!(),
+            };
+            match self
+                .controller
+                .request_processing_time(setup, operation, pattern)
+            {
+                Ok(ProcessingTimeRequest::Ready(estimate)) => {
+                    self.controller.cancel_processing_time();
+                    self.open_processing_time_dialog(label, estimate);
+                }
+                Ok(ProcessingTimeRequest::Pending(stamp)) => {
+                    self.pending_processing_time =
+                        Some(super::processing_time_view::PendingProcessingTime { stamp, label });
+                    self.status = "Preparing the processing time estimate…".into();
+                }
+                Err(error) => self.status = error,
+            }
+            return iced::Task::none();
+        }
         if let Err(error) = self.controller.activate_setup(setup) {
             self.status = error;
             return iced::Task::none();
@@ -215,49 +261,50 @@ impl App {
         self.switch_workspace(Workspace::Machining);
         self.controller
             .set_simulation_accuracy(self.settings.simulation.accuracy);
+        if action == ToolpathAction::Simulate {
+            let playback_operation = self
+                .focus_ops
+                .iter()
+                .next()
+                .copied()
+                .filter(|_| self.focus_ops.len() == 1);
+            match self.controller.prepare_playback(operation, pattern) {
+                Ok(PlaybackVerification::Ready { outcome, through }) => {
+                    let player = SimulationPlayer::from_verified(
+                        &self.controller,
+                        &outcome,
+                        playback_operation,
+                        through,
+                    );
+                    self.open_simulation_player(player);
+                }
+                Ok(PlaybackVerification::Pending(stamp)) => {
+                    self.pending_simulation = Some((stamp, playback_operation));
+                    self.show_stock = true;
+                    self.status = "Preparing stock for simulation…".into();
+                }
+                Err(error) => self.status = error,
+            }
+            return iced::Task::none();
+        }
         let run = if let Some(pattern_id) = pattern {
             self.controller
                 .start_pattern_toolpath_run(pattern_id, action == ToolpathAction::Recompute)
+        } else if let Some(id) = operation.filter(|_| action == ToolpathAction::Recompute) {
+            self.controller.recompute_operation_for_playback(id)
         } else {
-            self.controller.start_toolpath_run_with_predecessors(
-                operation,
-                action == ToolpathAction::Recompute,
-                action == ToolpathAction::Simulate && operation.is_some(),
-            )
+            self.controller
+                .start_toolpath_run(operation, action == ToolpathAction::Recompute)
         };
         match run {
             Ok(stamp) => {
                 if action == ToolpathAction::Export {
                     self.pending_toolpath_export = Some(stamp.clone());
                 }
-                if action == ToolpathAction::Simulate {
-                    self.pending_simulation = Some(stamp.clone());
-                    self.show_stock = true;
-                }
-                if action == ToolpathAction::ProcessingTime {
-                    self.pending_processing_time =
-                        Some(super::processing_time_view::PendingProcessingTime {
-                            stamp: stamp.clone(),
-                            label: match node {
-                                TreeNode::Setup(id) => self
-                                    .controller
-                                    .setups()
-                                    .iter()
-                                    .find(|setup| setup.id == id)
-                                    .map(|setup| format!("{} · setup #{id}", setup.name))
-                                    .unwrap_or_else(|| format!("Setup #{id}")),
-                                TreeNode::Operation(id) => format!("Operation #{id}"),
-                                TreeNode::Pattern(id) => format!("Pattern #{id}"),
-                                _ => "Program".to_string(),
-                            },
-                            feed_override: "100".to_string(),
-                        });
-                }
                 self.status = match action {
                     ToolpathAction::Recompute => "Recomputing toolpaths…",
-                    ToolpathAction::Simulate => "Simulating toolpaths…",
                     ToolpathAction::Export => "Preparing toolpaths for post processing…",
-                    ToolpathAction::ProcessingTime => "Calculating processing time…",
+                    ToolpathAction::Simulate | ToolpathAction::ProcessingTime => unreachable!(),
                 }
                 .into();
             }
@@ -265,8 +312,26 @@ impl App {
         }
         iced::Task::none()
     }
+
+    pub(super) fn open_simulation_player(&mut self, player: Result<SimulationPlayer, String>) {
+        match player {
+            Ok(mut player) => {
+                player.sync_force_material(&self.library);
+                player.configure(&self.settings.simulation, self.settings.view.stock_color);
+                self.show_stock = true;
+                self.simulation = Some(player);
+                self.status = "Simulation open. Press Play or drag the timeline.".into();
+            }
+            Err(error) => self.report_error(error),
+        }
+    }
+
     pub(super) fn report_run(&mut self) {
-        let Some(outcome) = self.controller.outcome() else {
+        self.report_setup_run(self.controller.active_setup_id());
+    }
+
+    pub(super) fn report_setup_run(&mut self, setup_id: u64) {
+        let Some(outcome) = self.controller.run_outcome_for_setup(setup_id) else {
             return;
         };
         let errors = outcome
@@ -290,6 +355,16 @@ impl App {
                 "Run incomplete. Run the job again before exporting.".to_string()
             }
         };
+        if setup_id != self.controller.active_setup_id() {
+            if let Some(setup) = self
+                .controller
+                .setups()
+                .iter()
+                .find(|setup| setup.id == setup_id)
+            {
+                self.status = format!("{} · {}", setup.name, self.status);
+            }
+        }
     }
     /// A read-only editor provides native drag selection, Select All and Copy.
     pub(super) fn output(&self) -> Element<'_, Message> {

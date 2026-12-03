@@ -680,6 +680,7 @@ pub(crate) fn emit_stay_down(
     guard: &[Polygon],
     reversed: bool,
     h: &Heights,
+    reposition_height: Option<f64>,
     levels: &[f64],
     link_threshold: f64,
     cancel: &CancelToken,
@@ -693,6 +694,10 @@ pub(crate) fn emit_stay_down(
     let cut = Tag::new(id, MoveKind::Cutting);
     let retract = Tag::new(id, MoveKind::Retract);
     let leaded = lead_in != Lead::None || lead_out != Lead::None;
+    let between_rings = Heights {
+        clearance: reposition_height.unwrap_or(h.clearance),
+        ..*h
+    };
 
     let mut from_z = h.retract.max(h.top_of_stock);
     for &z in levels {
@@ -852,7 +857,7 @@ pub(crate) fn emit_stay_down(
                 cleared_normal(rtan, reversed),
                 from_z,
                 z,
-                h,
+                &between_rings,
                 plunge,
                 feed,
                 plunge_feed,

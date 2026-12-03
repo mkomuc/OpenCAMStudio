@@ -1157,6 +1157,7 @@ fn resolve_document_input(
             continue;
         }
         if operation.rotary_wrap().is_some()
+            || operation.rotary_surface().is_some()
             || document.rotary_indexes.contains_key(&operation.id())
             || document
                 .geometry
@@ -1226,7 +1227,9 @@ fn resolve_document_input(
             resolve_operation_input(document, &mut resolved, operation, evaluate_heights);
         resolved.geometry.instances = base_instances;
         resolved_operation.map_err(|message| error(message).for_op(id))?;
-        if evaluate_heights && document.rotary_indexes.contains_key(&id) {
+        if evaluate_heights
+            && (document.rotary_indexes.contains_key(&id) || operation.rotary_surface().is_some())
+        {
             if let Some(settings) = document.setup().height_settings.get(&id) {
                 if document
                     .geometry
@@ -1237,8 +1240,8 @@ fn resolve_document_input(
                     continue;
                 }
                 // References such as SelectedContours depend on the binding's
-                // cutting interval. Resolve it after extracting indexed CAD,
-                // while keeping original placements for the indexed view.
+                // cutting interval. Resolve it after extracting CAD while
+                // retaining the original placements for height references.
                 let mut source = document.clone();
                 if let Some(binding) = resolved.geometry.bindings.get(&id) {
                     source.geometry.bindings.insert(id, binding.clone());

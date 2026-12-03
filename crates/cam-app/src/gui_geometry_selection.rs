@@ -141,6 +141,7 @@ pub(super) fn operation_geometry_labels(op: &Operation) -> Vec<String> {
 
 pub(super) fn selection_icon(name: &str, size: f32) -> iced::widget::Svg<'static> {
     let bytes: &'static [u8] = match name {
+        "body" => include_bytes!("../assets/icons/profile-selection/body.svg"),
         "face" => include_bytes!("../assets/icons/profile-selection/face.svg"),
         "chain" => include_bytes!("../assets/icons/profile-selection/chain.svg"),
         "silhouette" => include_bytes!("../assets/icons/profile-selection/silhouette.svg"),

@@ -32,6 +32,10 @@ impl App {
                     .inspection_setup()
                     .origin_position(work_offset)[2]
         };
+        self.format_height_value(plane, value)
+    }
+
+    pub(super) fn format_height_value(&self, plane: Plane, value: f64) -> String {
         fn precision(text: &str) -> usize {
             let (mantissa, exponent) = text
                 .trim()

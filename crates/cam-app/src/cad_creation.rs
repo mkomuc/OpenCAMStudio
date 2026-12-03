@@ -122,6 +122,9 @@ impl AppController {
             if operation.rotary_wrap().is_some() {
                 return Err("An operation cannot be both indexed and wrapped".into());
             }
+            if operation.rotary_surface().is_some() {
+                return Err("An operation cannot combine indexing with rotary cutting".into());
+            }
             document.rotary_indexes.insert(id, index);
         } else {
             document.rotary_indexes.remove(&id);

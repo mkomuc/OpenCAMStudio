@@ -87,6 +87,9 @@ impl AppController {
             if operation.rotary_wrap().is_some() {
                 return Err("An operation cannot be both indexed and wrapped".into());
             }
+            if operation.rotary_surface().is_some() {
+                return Err("An operation cannot combine indexing with rotary cutting".into());
+            }
         }
         if self.document().rotary_indexes.get(&id) == index.as_ref() {
             return Ok(());
@@ -115,14 +118,20 @@ impl AppController {
         if id == self.active_setup_id {
             return Ok(());
         }
+        if let Some(outcome) = self.outcome.take() {
+            self.inactive_outcomes.insert(self.active_setup_id, outcome);
+        }
         self.active_setup_id = id;
         self.document.update_view(|doc| doc.active_setup_id = id);
         self.active_origin = self.setup().origin_index;
         self.pending_op = None;
         self.selection = Selection::Setup;
         self.cad_selection.clear();
-        self.invalidate();
-        self.restore_saved_verification();
+        self.nc = None;
+        self.outcome = self.inactive_outcomes.remove(&id);
+        if self.outcome.is_none() && !self.jobs.has_request_for_setup(id) {
+            self.restore_saved_verification();
+        }
         Ok(())
     }
 
@@ -1022,6 +1031,9 @@ impl AppController {
             } else {
                 document.rotary_indexes.remove(&id);
             }
+        }
+        if operation.rotary_surface().is_some() && document.rotary_indexes.contains_key(&id) {
+            return Err("An operation cannot combine indexing with rotary cutting".into());
         }
         let automatic = document
             .rotary_indexes

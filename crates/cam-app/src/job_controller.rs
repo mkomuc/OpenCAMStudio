@@ -1,7 +1,22 @@
 //! Submit snapshots and publish only matching service results.
 use super::*;
-use crate::jobs::{JobInputs, JobProgress, JobStamp};
+use crate::jobs::{JobInputs, JobProgress, JobStamp, RunOptions};
 use std::sync::Arc;
+
+#[cfg(feature = "gui")]
+pub(crate) enum PlaybackVerification {
+    Ready {
+        outcome: Arc<RunOutcome>,
+        through: Option<u32>,
+    },
+    Pending(JobStamp),
+}
+
+#[cfg(feature = "gui")]
+pub(crate) enum ProcessingTimeRequest {
+    Ready(Result<cam_cldata::ProcessingTime, String>),
+    Pending(JobStamp),
+}
 
 impl AppController {
     #[cfg(feature = "gui")]
@@ -22,25 +37,38 @@ impl AppController {
             return false;
         }
         self.simulation_accuracy = value;
-        self.cancel_run();
+        self.jobs.cancel();
+        self.outcome = None;
+        self.inactive_outcomes.clear();
+        #[cfg(feature = "gui")]
+        self.clear_cached_runs();
+        self.nc = None;
         true
     }
 
     pub(crate) fn job_inputs(&self) -> JobInputs {
+        self.job_inputs_for_setup(self.setup())
+    }
+
+    fn job_inputs_for_setup(&self, setup: &Setup) -> JobInputs {
         // Keep the complete validated setup graph in worker snapshots. Exclusion and
         // disabled datums are run filters applied by the planner; pruning source ops
         // here would leave pattern membership dangling.
         let mut document = self.document().clone();
-        document.active_setup_id = self.active_setup_id;
-        let (min, max) = self.stock_box();
-        let frame_error = self.validate_setup_frame(self.setup()).err().or_else(|| {
-            if self.setup().stock != Stock::PreviousSetup {
+        document.active_setup_id = if document.setups.is_empty() {
+            self.active_setup_id
+        } else {
+            setup.id
+        };
+        let (min, max) = document.stock_bounds_for(setup);
+        let frame_error = self.validate_setup_frame(setup).err().or_else(|| {
+            if setup.stock != Stock::PreviousSetup {
                 return None;
             }
             let at = document
                 .setups
                 .iter()
-                .position(|s| s.id == self.active_setup_id)
+                .position(|s| s.id == setup.id)
                 .unwrap();
             let start = document.setups[..at]
                 .iter()
@@ -64,7 +92,10 @@ impl AppController {
             frame_error,
             preview_program: None,
             preview_resolution: None,
+            preview_rotary_frame: None,
+            preview_initial_stock: None,
             toolpath_preview: false,
+            planning_only: false,
             display_only: false,
             removal_analysis: false,
             stock_force_surfaces: false,
@@ -73,17 +104,19 @@ impl AppController {
     }
     /// Generation, verification and mesh preparation run in the bounded worker lane.
     pub fn start_run(&mut self) -> JobStamp {
-        self.automatic_toolpath_run = false;
-        let inputs = self.job_inputs();
-        self.submit_run(inputs, None)
+        self.submit_run(self.job_inputs(), RunOptions::default())
     }
 
     /// Apply changed operation configuration without reviewing unchanged later
     /// operations. Those retain their yellow dependency status until a user run.
     pub fn start_automatic_run(&mut self) -> JobStamp {
-        let inputs = self.job_inputs();
-        self.automatic_toolpath_run = true;
-        self.submit_run(inputs, None)
+        self.submit_run(
+            self.job_inputs(),
+            RunOptions {
+                automatic: true,
+                ..Default::default()
+            },
+        )
     }
 
     /// Run the active setup or one of its included operations. Filtering the
@@ -104,10 +137,25 @@ impl AppController {
         recompute: bool,
         include_predecessors: bool,
     ) -> Result<JobStamp, String> {
-        if self.setups().is_empty() {
+        let (inputs, ids) =
+            Self::toolpath_inputs(self.job_inputs(), operation, include_predecessors)?;
+        Ok(self.submit_run(
+            inputs,
+            RunOptions {
+                recompute: if recompute { ids } else { Vec::new() },
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn toolpath_inputs(
+        mut inputs: JobInputs,
+        operation: Option<u32>,
+        include_predecessors: bool,
+    ) -> Result<(JobInputs, Vec<u32>), String> {
+        if inputs.document.setups.is_empty() {
             return Err("Create a setup before generating toolpaths.".into());
         }
-        let mut inputs = self.job_inputs();
         if let Some(id) = operation {
             let document = Arc::make_mut(&mut inputs.document);
             let operations = &document.setup().operations;
@@ -115,6 +163,9 @@ impl AppController {
                 .iter()
                 .position(|op| op.id() == id)
                 .ok_or_else(|| "The selected operation no longer exists.".to_string())?;
+            if !document.operation_is_included(document.setup().id, id) {
+                return Err("The operation or its origin is suppressed.".into());
+            }
             let ids: Vec<u32> = operations
                 .iter()
                 .enumerate()
@@ -126,6 +177,7 @@ impl AppController {
                     }
                 })
                 .map(|(_, op)| op.id())
+                .filter(|&id| document.operation_is_included(document.setup().id, id))
                 .collect();
             document.excluded_operations.extend(ids);
         }
@@ -147,13 +199,7 @@ impl AppController {
                     .into(),
             );
         }
-        let cache = recompute.then(|| {
-            let mut cache = self.operation_cache.clone();
-            cache.invalidate_operations(&ids);
-            cache
-        });
-        self.automatic_toolpath_run = false;
-        Ok(self.submit_run(inputs, cache))
+        Ok((inputs, ids))
     }
 
     /// Run exactly one pattern, retaining every included source at each instance.
@@ -162,10 +208,23 @@ impl AppController {
         pattern_id: u64,
         recompute: bool,
     ) -> Result<JobStamp, String> {
-        if self.setups().is_empty() {
+        let (inputs, ids) = Self::pattern_toolpath_inputs(self.job_inputs(), pattern_id)?;
+        Ok(self.submit_run(
+            inputs,
+            RunOptions {
+                recompute: if recompute { ids } else { Vec::new() },
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn pattern_toolpath_inputs(
+        mut inputs: JobInputs,
+        pattern_id: u64,
+    ) -> Result<(JobInputs, Vec<u32>), String> {
+        if inputs.document.setups.is_empty() {
             return Err("Create a setup before generating toolpaths.".into());
         }
-        let mut inputs = self.job_inputs();
         let members: BTreeSet<u32> = inputs
             .document
             .setup()
@@ -178,15 +237,15 @@ impl AppController {
             .copied()
             .collect();
         let document = Arc::make_mut(&mut inputs.document);
-        let ids_all: Vec<u32> = document
+        let excluded: Vec<u32> = document
             .setup()
             .operations
             .iter()
             .map(Operation::id)
+            .filter(|id| !members.contains(id))
+            .filter(|&id| document.operation_is_included(document.setup().id, id))
             .collect();
-        document
-            .excluded_operations
-            .extend(ids_all.into_iter().filter(|id| !members.contains(id)));
+        document.excluded_operations.extend(excluded);
         let setup_id = document.setup().id;
         let ids: Vec<_> = document
             .setup()
@@ -198,13 +257,236 @@ impl AppController {
         if ids.is_empty() {
             return Err("No included source operations in this pattern.".into());
         }
-        let cache = recompute.then(|| {
-            let mut cache = self.operation_cache.clone();
-            cache.invalidate_operations(&ids);
-            cache
-        });
-        self.automatic_toolpath_run = false;
-        Ok(self.submit_run(inputs, cache))
+        Ok((inputs, ids))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn recompute_operation_for_playback(&mut self, id: u32) -> Result<JobStamp, String> {
+        let (inputs, ids) = Self::toolpath_inputs(self.job_inputs(), Some(id), true)?;
+        Ok(self.submit_run(
+            inputs,
+            RunOptions {
+                recompute: vec![id],
+                export_operation: (ids.len() > 1).then_some(id),
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn prepare_playback(
+        &mut self,
+        operation: Option<u32>,
+        pattern: Option<u64>,
+    ) -> Result<PlaybackVerification, String> {
+        let (inputs, ids) = match pattern {
+            Some(id) => Self::pattern_toolpath_inputs(self.job_inputs(), id)?,
+            None => Self::toolpath_inputs(self.job_inputs(), operation, true)?,
+        };
+        let fingerprint = self.verification_fingerprint(&inputs);
+        if let Some(stamp) = self
+            .jobs
+            .pending_verification(self.document_epoch, &fingerprint)
+        {
+            return Ok(PlaybackVerification::Pending(stamp));
+        }
+        if let Some(outcome) = self.matching_verification(&fingerprint) {
+            return Ok(PlaybackVerification::Ready {
+                outcome,
+                through: None,
+            });
+        }
+        // A verified full program already includes the actual approach and stock
+        // for the selected operation, including interleaved pattern instances.
+        if let Some(id) = operation {
+            let full = self.verification_fingerprint(&self.job_inputs());
+            if let Some(outcome) = self.matching_verification(&full).filter(|outcome| {
+                outcome
+                    .program
+                    .steps()
+                    .iter()
+                    .filter_map(cam_cldata::Step::tag)
+                    .any(|tag| tag.op_id == id)
+            }) {
+                return Ok(PlaybackVerification::Ready {
+                    outcome,
+                    through: Some(id),
+                });
+            }
+        }
+        Ok(PlaybackVerification::Pending(self.enqueue_run(
+            inputs,
+            fingerprint,
+            RunOptions {
+                export_operation: operation.filter(|_| ids.len() > 1),
+                ..Default::default()
+            },
+        )))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn verified_stock_through(&self, operation: u32) -> Option<Arc<RunOutcome>> {
+        let (inputs, _) = Self::toolpath_inputs(self.job_inputs(), Some(operation), true).ok()?;
+        self.matching_verification(&self.verification_fingerprint(&inputs))
+    }
+
+    #[cfg(feature = "gui")]
+    fn matching_verification(&self, fingerprint: &str) -> Option<Arc<RunOutcome>> {
+        self.matching_setup_verification(self.active_setup_id, fingerprint)
+    }
+
+    #[cfg(feature = "gui")]
+    fn matching_setup_verification(
+        &self,
+        setup: u64,
+        fingerprint: &str,
+    ) -> Option<Arc<RunOutcome>> {
+        let current = |outcome: &&Arc<RunOutcome>| {
+            outcome.completion == JobCompletion::Complete
+                && outcome.stamp.as_ref().is_some_and(|stamp| {
+                    stamp.revision == self.document_epoch && stamp.input_fingerprint == fingerprint
+                })
+        };
+        let latest = if setup == self.active_setup_id {
+            self.outcome.as_ref()
+        } else {
+            self.inactive_outcomes.get(&setup)
+        };
+        latest
+            .iter()
+            .copied()
+            .chain(self.verified_scopes.iter().rev())
+            .chain(self.verified_setups.get(&setup))
+            .find(current)
+            .cloned()
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn playback_source_current(&self, setup: u64, stamp: &JobStamp) -> bool {
+        setup == self.active_setup_id
+            && stamp.revision == self.document_epoch
+            && self
+                .matching_verification(&stamp.input_fingerprint)
+                .is_some_and(|outcome| outcome.stamp.as_ref() == Some(stamp))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn playback_jobs(&self, source: &JobStamp) -> crate::jobs::JobService {
+        self.jobs.playback(&self.playback_stock, source.clone())
+    }
+
+    #[cfg(feature = "gui")]
+    pub(super) fn clear_cached_runs(&mut self) {
+        self.verified_setups.clear();
+        self.verified_scopes.clear();
+        self.playback_stock = Default::default();
+        self.processing_time_jobs.cancel();
+        self.processing_time_estimates.clear();
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn request_processing_time(
+        &mut self,
+        setup: u64,
+        operation: Option<u32>,
+        pattern: Option<u64>,
+    ) -> Result<ProcessingTimeRequest, String> {
+        let setup = self
+            .setups()
+            .iter()
+            .find(|candidate| candidate.id == setup)
+            .ok_or("Setup no longer exists.")?;
+        let inputs = self.job_inputs_for_setup(setup);
+        let (mut inputs, _) = match pattern {
+            Some(id) => Self::pattern_toolpath_inputs(inputs, id)?,
+            None => Self::toolpath_inputs(inputs, operation, false)?,
+        };
+        let fingerprint = self.verification_fingerprint(&inputs);
+        if let Some(outcome) = self.matching_setup_verification(setup.id, &fingerprint) {
+            return Ok(ProcessingTimeRequest::Ready(
+                self.estimate_processing_time(&outcome.program),
+            ));
+        }
+        if let Some(saved) = self
+            .saved_verification
+            .get(&setup.id)
+            .filter(|saved| saved.fingerprint == fingerprint)
+        {
+            return Ok(ProcessingTimeRequest::Ready(
+                self.estimate_processing_time(&saved.program),
+            ));
+        }
+        if let Some(estimate) = self.processing_time_estimates.get(&fingerprint) {
+            return Ok(ProcessingTimeRequest::Ready(Ok(*estimate)));
+        }
+        if let Some(stamp) = self
+            .processing_time_jobs
+            .pending_verification(self.document_epoch, &fingerprint)
+        {
+            return Ok(ProcessingTimeRequest::Pending(stamp));
+        }
+        inputs.planning_only = true;
+        Ok(ProcessingTimeRequest::Pending(
+            self.processing_time_jobs.start(
+                self.document_epoch,
+                fingerprint,
+                inputs,
+                self.operation_cache.clone(),
+            ),
+        ))
+    }
+
+    #[cfg(feature = "gui")]
+    fn estimate_processing_time(
+        &self,
+        program: &Program,
+    ) -> Result<cam_cldata::ProcessingTime, String> {
+        program.processing_time(
+            self.machine.rapid_rate,
+            self.machine.tool_change_seconds,
+            100.,
+        )
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn poll_processing_time(
+        &mut self,
+    ) -> Option<(JobStamp, Result<cam_cldata::ProcessingTime, String>)> {
+        let result = self.processing_time_jobs.poll(self.document_epoch)?;
+        let estimate = if result.outcome.completion == JobCompletion::Complete {
+            let estimate = self.estimate_processing_time(&result.outcome.program);
+            if let Ok(estimate) = estimate {
+                self.processing_time_estimates
+                    .insert(result.stamp.input_fingerprint.clone(), estimate);
+            }
+            estimate
+        } else {
+            Err(result
+                .outcome
+                .diagnostics
+                .into_iter()
+                .find(|diagnostic| diagnostic.severity == Severity::Error)
+                .map_or_else(
+                    || "Unable to assemble the requested toolpath.".into(),
+                    |diagnostic| diagnostic.message,
+                ))
+        };
+        Some((result.stamp, estimate))
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn processing_time_progress(&self) -> Option<JobProgress> {
+        self.processing_time_jobs.progress()
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn processing_time_needs_poll(&self) -> bool {
+        self.processing_time_jobs.needs_poll()
+    }
+
+    #[cfg(feature = "gui")]
+    pub(crate) fn cancel_processing_time(&mut self) {
+        self.processing_time_jobs.cancel();
     }
 
     fn verification_fingerprint(&self, inputs: &JobInputs) -> String {
@@ -268,19 +550,42 @@ impl AppController {
         cam_model::GeometryAsset::fingerprint_source(&bytes)
     }
 
-    fn submit_run(
+    fn submit_run(&mut self, inputs: JobInputs, options: RunOptions) -> JobStamp {
+        let fingerprint = self.verification_fingerprint(&inputs);
+        self.enqueue_run(inputs, fingerprint, options)
+    }
+
+    fn enqueue_run(
         &mut self,
         inputs: JobInputs,
-        cache: Option<cam_toolpath::OperationCache>,
+        fingerprint: String,
+        options: RunOptions,
     ) -> JobStamp {
-        let fingerprint = self.verification_fingerprint(&inputs);
+        #[cfg(feature = "gui")]
+        {
+            let matches = |outcome: &Arc<RunOutcome>| {
+                outcome
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.input_fingerprint == fingerprint)
+            };
+            self.verified_scopes.retain(|outcome| !matches(outcome));
+            if self
+                .verified_setups
+                .get(&self.active_setup_id)
+                .is_some_and(matches)
+            {
+                self.verified_setups.remove(&self.active_setup_id);
+            }
+        }
         self.outcome = None;
         self.nc = None;
-        self.jobs.start(
+        self.jobs.enqueue(
             self.document_epoch,
             fingerprint,
             inputs,
-            cache.unwrap_or_else(|| self.operation_cache.clone()),
+            self.operation_cache.clone(),
+            options,
         )
     }
     #[cfg(test)]
@@ -289,35 +594,86 @@ impl AppController {
     }
     /// Returns true only when a current result was installed.
     pub fn poll_run(&mut self) -> bool {
-        let Some(result) = self.jobs.poll(self.document_epoch) else {
+        self.poll_run_result() == Some(self.active_setup_id)
+    }
+
+    pub(crate) fn poll_run_result(&mut self) -> Option<u64> {
+        let result = self.jobs.poll(self.document_epoch)?;
+        self.operation_cache = result.cache;
+        self.publish_run(
+            result.setup_id,
+            result.outcome,
+            Some(&result.stamp.input_fingerprint),
+            result.automatic,
+        );
+        Some(result.setup_id)
+    }
+
+    pub(super) fn publish_run(
+        &mut self,
+        setup_id: u64,
+        outcome: RunOutcome,
+        submitted: Option<&str>,
+        automatic: bool,
+    ) {
+        self.record_toolpath_fingerprints(&outcome, automatic);
+        let full = self.remember_full_verification(setup_id, &outcome, submitted);
+        let outcome = Arc::new(outcome);
+        #[cfg(feature = "gui")]
+        if let Some(stamp) = outcome
+            .stamp
+            .as_ref()
+            .filter(|_| outcome.completion == JobCompletion::Complete)
+        {
+            if full {
+                self.verified_setups.insert(setup_id, outcome.clone());
+            } else {
+                const RECENT_SCOPES: usize = 8;
+                self.verified_scopes.retain(|old| {
+                    old.stamp.as_ref().map(|s| &s.input_fingerprint)
+                        != Some(&stamp.input_fingerprint)
+                });
+                if self.verified_scopes.len() >= RECENT_SCOPES {
+                    self.verified_scopes.pop_front();
+                }
+                self.verified_scopes.push_back(outcome.clone());
+            }
+        }
+        #[cfg(not(feature = "gui"))]
+        let _ = full;
+        if setup_id == self.active_setup_id {
+            self.outcome = Some(outcome);
+            self.nc = None;
+        } else {
+            self.inactive_outcomes.insert(setup_id, outcome);
+        }
+    }
+
+    fn remember_full_verification(
+        &mut self,
+        setup_id: u64,
+        outcome: &RunOutcome,
+        submitted: Option<&str>,
+    ) -> bool {
+        let Some(setup) = self.setups().iter().find(|s| s.id == setup_id) else {
             return false;
         };
-        let fingerprint = result.stamp.input_fingerprint.clone();
-        self.operation_cache = result.cache;
-        self.outcome = Some(result.outcome);
-        self.record_toolpath_fingerprints();
-        self.remember_full_verification(Some(&fingerprint));
-        self.nc = None;
-        true
-    }
-    pub(super) fn remember_full_verification(&mut self, submitted: Option<&str>) {
-        let inputs = self.job_inputs();
+        let inputs = self.job_inputs_for_setup(setup);
         let fingerprint = self.verification_fingerprint(&inputs);
         if submitted.is_some_and(|saved| saved != fingerprint) {
-            return;
+            return false;
         }
-        let Some(outcome) = self.outcome.as_ref() else {
-            return;
-        };
         if outcome.completion == JobCompletion::Failed {
-            self.saved_verification.remove(&self.active_setup_id);
-            return;
+            self.saved_verification.remove(&setup_id);
+            #[cfg(feature = "gui")]
+            self.verified_setups.remove(&setup_id);
+            return false;
         }
         if outcome.completion != JobCompletion::Complete {
-            return;
+            return false;
         }
         self.saved_verification.insert(
-            self.active_setup_id,
+            setup_id,
             crate::project::StoredVerification {
                 fingerprint,
                 program: outcome.program.clone(),
@@ -358,6 +714,7 @@ impl AppController {
                 },
             },
         );
+        true
     }
 
     pub(super) fn restore_saved_verification(&mut self) -> bool {
@@ -455,7 +812,7 @@ impl AppController {
             saved.initial_stock.clone()
         };
         let scene = inputs.program_scene(&saved.program, &CancelToken::new());
-        self.outcome = Some(RunOutcome {
+        let outcome = Arc::new(RunOutcome {
             completion: JobCompletion::Complete,
             stamp: Some(JobStamp {
                 request_id: 0,
@@ -476,16 +833,35 @@ impl AppController {
             collisions: saved.collisions.clone(),
             ..Default::default()
         });
+        #[cfg(feature = "gui")]
+        self.verified_setups
+            .insert(self.active_setup_id, outcome.clone());
+        self.outcome = Some(outcome);
         true
     }
 
     #[cfg(feature = "gui")]
     pub(crate) fn run_preview(&self) -> Option<&RunOutcome> {
-        self.jobs.preview()
+        self.jobs
+            .preview()
+            .filter(|_| self.run_setup_id() == Some(self.active_setup_id))
     }
     #[cfg(feature = "gui")]
     pub(crate) fn run_preview_revision(&self) -> Option<usize> {
-        self.jobs.preview_revision()
+        self.run_preview()
+            .and_then(|_| self.jobs.preview_revision())
+    }
+    #[cfg(feature = "gui")]
+    pub(crate) fn run_setup_id(&self) -> Option<u64> {
+        self.jobs.pending_setup_id()
+    }
+    #[cfg(feature = "gui")]
+    pub(crate) fn run_outcome_for_setup(&self, id: u64) -> Option<&RunOutcome> {
+        if id == self.active_setup_id {
+            self.outcome()
+        } else {
+            self.inactive_outcomes.get(&id).map(Arc::as_ref)
+        }
     }
     pub fn run_pending(&self) -> bool {
         self.jobs.pending()
@@ -497,9 +873,13 @@ impl AppController {
         self.jobs.progress()
     }
     pub fn cancel_run(&mut self) {
+        let clear_active =
+            !self.jobs.pending() || self.jobs.has_request_for_setup(self.active_setup_id);
         self.jobs.cancel();
-        self.outcome = None;
-        self.nc = None;
+        if clear_active {
+            self.outcome = None;
+            self.nc = None;
+        }
     }
     /// Status follows execution order: changes upstream invalidate every later
     /// operation, even when its independent cutting fragment remains reusable.
@@ -630,6 +1010,12 @@ impl AppController {
                 if op.rotary_wrap().is_some() {
                     bytes.extend_from_slice(&cam_toolpath::ROTARY_WRAP_REVISION.to_le_bytes());
                 }
+                if op.rotary_surface().is_some() {
+                    bytes.extend_from_slice(&cam_toolpath::ROTARY_SURFACE_REVISION.to_le_bytes());
+                    bytes.extend_from_slice(
+                        &serde_json::to_vec(&setup.heights).expect("setup heights serialize"),
+                    );
+                }
                 if matches!(op, Operation::Adaptive(_)) {
                     bytes.extend_from_slice(
                         &cam_toolpath::AdaptiveStrategy::DOMAIN_REVISION.to_le_bytes(),
@@ -674,10 +1060,7 @@ impl AppController {
         result
     }
 
-    pub(crate) fn record_toolpath_fingerprints(&mut self) {
-        let Some(outcome) = &self.outcome else {
-            return;
-        };
+    fn record_toolpath_fingerprints(&mut self, outcome: &RunOutcome, automatic: bool) {
         if outcome.completion != JobCompletion::Complete {
             return;
         }
@@ -694,7 +1077,7 @@ impl AppController {
                     .toolpath_fingerprints
                     .get(&id)
                     .is_some_and(|saved| saved.split(':').next() == fingerprint.split(':').next());
-                if !self.automatic_toolpath_run || !own_unchanged {
+                if !automatic || !own_unchanged {
                     self.toolpath_fingerprints.insert(id, fingerprint.clone());
                 }
             }
@@ -852,9 +1235,7 @@ mod tests {
 
         let mut app = app();
         app.run(&CancelToken::new());
-        app.outcome
-            .as_mut()
-            .unwrap()
+        Arc::make_mut(app.outcome.as_mut().unwrap())
             .collisions
             .push(cam_sim::Collision {
                 kind: cam_sim::CollisionKind::RapidThroughStock,
@@ -866,7 +1247,8 @@ mod tests {
                 step_index: Some(1),
                 fraction: 0.5,
             });
-        app.remember_full_verification(None);
+        let outcome = Arc::unwrap_or_clone(app.outcome.take().unwrap());
+        app.publish_run(app.active_setup_id, outcome, None, false);
         let path = std::env::temp_dir().join(format!(
             "collision-verification-{}.ocam",
             std::process::id()
@@ -1123,6 +1505,47 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gui")]
+    fn processing_time_assembles_cached_cuts_without_running_stock_verification() {
+        let mut app = app();
+        let setup = app.active_setup_id();
+        let verified = app.start_run();
+        drain(&mut app);
+        assert!(app.toolpath_is_up_to_date(1));
+        assert!(matches!(
+            app.request_processing_time(setup, Some(1), None),
+            Ok(ProcessingTimeRequest::Pending(_))
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            if let Some(result) = app.processing_time_jobs.poll(app.revision()) {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            assert_ne!(
+                app.processing_time_progress().unwrap().phase,
+                crate::JobPhase::Verification
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(result.outcome.completion, JobCompletion::Complete);
+        assert_eq!(result.cache.stats.reused, 1);
+        assert_eq!(result.cache.stats.computed, 0);
+        assert!(result.outcome.stock_snapshot.is_none());
+        assert!(result.outcome.stock_vertices.is_empty());
+        let ids: BTreeSet<_> = result
+            .outcome
+            .program
+            .steps()
+            .iter()
+            .filter_map(cam_cldata::Step::tag)
+            .map(|tag| tag.op_id)
+            .collect();
+        assert_eq!(ids, BTreeSet::from([1]));
+        assert_eq!(app.outcome().unwrap().stamp.as_ref(), Some(&verified));
+    }
+
+    #[test]
     fn context_jobs_scope_generation_export_and_forced_recompute() {
         let mut app = app();
         let original = app.document().clone();
@@ -1290,6 +1713,44 @@ mod tests {
         );
         assert!(!app.run_pending());
     }
+
+    #[test]
+    fn switching_setups_and_requesting_another_run_keeps_the_first_job() {
+        let mut app = app();
+        let first = app.active_setup_id();
+        let second = app.duplicate_setup(first).unwrap();
+        let second_op = app
+            .setups()
+            .iter()
+            .find(|setup| setup.id == second)
+            .unwrap()
+            .operations[0]
+            .id();
+        app.activate_setup(first).unwrap();
+        let (entered, release) = gate(&mut app);
+        let first_run = app.start_run();
+        let token = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        app.activate_setup(second).unwrap();
+        assert_eq!(app.revision(), first_run.revision);
+        let second_run = app.start_toolpath_run(Some(second_op), true).unwrap();
+        assert_eq!(app.jobs.pending_setup_id(), Some(first));
+        assert!(!token.is_cancelled());
+        release.send(()).unwrap();
+        drain(&mut app);
+
+        assert_eq!(app.outcome().unwrap().stamp.as_ref(), Some(&second_run));
+        assert!(app.toolpath_is_up_to_date(second_op));
+        assert!(app.toolpath_is_up_to_date(0));
+        assert!(app.saved_verification.contains_key(&first));
+        app.activate_setup(first).unwrap();
+        let first_outcome = app.outcome().unwrap();
+        assert_eq!(first_outcome.stamp.as_ref(), Some(&first_run));
+        assert_eq!(first_outcome.completion, JobCompletion::Complete);
+        app.activate_setup(second).unwrap();
+        assert_eq!(app.outcome().unwrap().stamp.as_ref(), Some(&second_run));
+    }
+
     #[test]
     fn cancelling_forced_recompute_preserves_existing_paths_and_statuses() {
         let mut app = app();

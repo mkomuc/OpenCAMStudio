@@ -1,7 +1,8 @@
 # Numeric parameter formulas
 
 Numeric machining parameters support Excel-style formulas across Profile, Pocket,
-Face, Drill, Bore, Thread, Chamfer, Engrave, Carve, 3D Adaptive and 3D Parallel/Scallop.
+Face, Drill, Bore, Thread, Chamfer, Engrave, Carve, 3D Adaptive, 3D Parallel/Scallop,
+Rotary Roughing and Rotary Parallel.
 This includes cutting data, depths and stepdowns, stepovers and overlaps, allowances,
 finishing and roughing passes, tolerances, angles, leads, ramping and entry positions.
 Pass-count formulas must evaluate to whole numbers within the same limits as literal
@@ -16,6 +17,7 @@ Start a formula with `=`, for example:
 - Roughing pass count: `=Math.ceil(tool_diameter / 4)`
 - Cutting speed: `=1000 / 7`
 - Feed per tooth: `=1 / 73`
+- Rotary back limit: `=rotaryFrontLimit + max(20; tool_diameter * 4)`
 
 The source is visible while editing. Enter or moving focus finishes the field and
 displays its calculated value. Focus it again to restore the original formula

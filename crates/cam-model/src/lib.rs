@@ -12,8 +12,8 @@
 mod cutting_data;
 mod rotary;
 pub use rotary::{
-    AutomaticRotaryIndex, ResolvedIndexedCut, RotaryAxis, RotaryIndex, RotaryMachiningOrder,
-    RotaryWrap,
+    AutomaticRotaryIndex, ResolvedIndexedCut, RotaryAxis, RotaryFinishStyle, RotaryFinishing,
+    RotaryIndex, RotaryMachiningOrder, RotaryRoughStyle, RotaryRoughing, RotarySurface, RotaryWrap,
 };
 mod cutting_forces;
 pub use cutting_forces::{CuttingEngagement, CuttingForceEstimate, CuttingLoad};
@@ -56,8 +56,8 @@ mod validate;
 
 pub use cam_cldata::Point3;
 pub use document::{
-    AdaptiveContainment, AdaptiveOp, AdaptiveParams, Axis, CarveClearing, CarveOp, ChamferFace,
-    ChamferOp, CircularDistribution, ClearParams, Clearing, Comp, Document, Drawing, DrillGeometry,
+    AdaptiveContainment, AdaptiveEntry, AdaptiveOp, AdaptiveParams, Axis, CarveClearing, CarveOp,
+    ChamferFace, ChamferOp, CircularDistribution, ClearParams, Clearing, Comp, Document, Drawing, DrillGeometry,
     DrillOp, EngraveOp, ExecutionItem, FaceLinking, FaceOp, Hand, Heights, Lead,
     LinearPatternDirection, Operation, OperationPattern, Origin, ParallelOp, PatternDirection,
     PatternKind, PatternOptions, PatternOrder, PatternSpacing, Plunge, PocketOp, ProfileContour,

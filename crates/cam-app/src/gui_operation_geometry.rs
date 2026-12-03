@@ -72,10 +72,12 @@ fn modes(kind: OpKind, cad: bool) -> Vec<(CadFilter, &'static str, &'static str)
         OpKind::Drill => vec![(CadFilter::Loop, "drill", "Add Hole Circles. Select circular holes in the drawing.")],
         OpKind::Bore => vec![(CadFilter::Face, "bore", "Select cylindrical holes or bosses with equal diameter and heights, or circular drawing loops.")],
         OpKind::Thread => vec![(CadFilter::Face, "thread", "Add Thread Centres. Select cylindrical bores or bosses with the same diameter and cutting heights; for a drawing, select circular holes.")],
-        OpKind::Spiral => vec![(CadFilter::Body, "silhouette", "Add solid bodies to 3D Spiral finishing."), (CadFilter::Face, "face", "Add machining faces. All setup bodies remain protected.")],
-        OpKind::Parallel => vec![(CadFilter::Body, "silhouette", "Add solid bodies to 3D Parallel finishing."), (CadFilter::Face, "face", "Add machining faces. All setup bodies remain protected.")],
+        OpKind::Parallel | OpKind::Spiral => vec![
+            (CadFilter::Body, "body", "Select whole solid bodies for 3D finishing."),
+            (CadFilter::Face, "face", "Add machining faces. All setup bodies remain protected."),
+        ],
         OpKind::Adaptive => vec![
-            (CadFilter::Body, "silhouette", "Add solid bodies to 3D Adaptive Clearing. Multiple bodies and instances can be selected."),
+            (CadFilter::Body, "body", "Select whole solid bodies for 3D Adaptive Clearing. Multiple bodies and instances can be selected."),
             (CadFilter::Face, "face", "Add individual faces to 3D Adaptive Clearing. Faces need a positive-area projection onto setup XY; selection never expands to the whole body."),
         ],
         _ => Vec::new(),
@@ -373,11 +375,11 @@ impl App {
                     (OpKind::Drill, _) => "drill",
                     (OpKind::Bore, _) => "bore",
                     (OpKind::Thread, _) => "thread",
-                    (OpKind::Face, Some(EntityKind::Silhouette))
-                    | (
+                    (OpKind::Face, Some(EntityKind::Silhouette)) => "silhouette",
+                    (
                         OpKind::Adaptive | OpKind::Parallel | OpKind::Spiral,
                         Some(EntityKind::Body),
-                    ) => "silhouette",
+                    ) => "body",
                     (_, Some(EntityKind::Face)) => "face",
                     _ => "chain",
                 },
@@ -1195,7 +1197,7 @@ impl App {
                         }
                     } else if matches!(kind, OpKind::Adaptive | OpKind::Parallel | OpKind::Spiral) {
                         if self.cad_filter == CadFilter::Body {
-                            "silhouette"
+                            "body"
                         } else {
                             "face"
                         }
@@ -1264,7 +1266,7 @@ impl App {
                 modes(kind, cad)
             } else if matches!(kind, OpKind::Adaptive | OpKind::Parallel | OpKind::Spiral) {
                 vec![
-                    (CadFilter::Body, "silhouette", "Whole solid body"),
+                    (CadFilter::Body, "body", "Select whole solid bodies"),
                     (
                         CadFilter::Face,
                         "face",
@@ -1733,16 +1735,22 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_geometry_modes_preserve_mixed_body_and_face_selection() {
-        if !crate::test_fixture::available("chamfer_test.ocam") {
-            return;
+    fn surface_geometry_modes_use_body_and_face_icons_and_preserve_mixed_picks() {
+        for kind in [OpKind::Adaptive, OpKind::Parallel, OpKind::Spiral] {
+            assert_eq!(
+                modes(kind, true)
+                    .into_iter()
+                    .map(|(filter, icon, _)| (filter, icon))
+                    .collect::<Vec<_>>(),
+                vec![(CadFilter::Body, "body"), (CadFilter::Face, "face")]
+            );
         }
         let (mut app, _) = App::new();
         app.controller = AppController::new(crate::default_machine());
         app.controller
             .open_project(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../testfiles/chamfer_test.ocam"),
+                    .join("tests/fixtures/stepped_rotary.ocam"),
             )
             .unwrap();
         app.controller.select(Selection::Setup);
@@ -1763,21 +1771,18 @@ mod tests {
             id: asset.topology.faces[0].id,
             ..body.clone()
         };
-        assert_eq!(
-            modes(OpKind::Adaptive, true)
-                .into_iter()
-                .map(|(filter, _, _)| filter)
-                .collect::<Vec<_>>(),
-            vec![CadFilter::Body, CadFilter::Face]
-        );
-        app.cad_pending_kind = Some(OpKind::Adaptive);
-        app.controller
-            .try_set_adaptive_cad_selection(vec![body.clone()])
-            .unwrap();
+        let _ = app.update(Message::BeginOp(OpKind::Adaptive));
+        let _ = app.update(Message::OperationTabChanged(OperationTab::Geometry));
+        let _ = app.update(Message::OperationGeometry(GeometryMessage::Add(
+            CadFilter::Body,
+        )));
+        assert!(app.geometry_editor.is_some());
+        assert!(app.cad_filter_explicit);
+        assert_eq!(app.machining_viewport().cad_filter, EntityKind::Body);
+        let _ = app.update(Message::CadSelect(body.clone()));
         let _ = app.update(Message::GeometryFilterChanged(CadFilter::Face));
         assert_eq!(app.cad_filter, CadFilter::Face);
         assert_eq!(app.controller.cad_selection(), std::slice::from_ref(&body));
-        app.geometry_additive = true;
         let _ = app.update(Message::CadSelect(face.clone()));
         assert_eq!(app.controller.cad_selection(), &[body, face]);
     }

@@ -1299,6 +1299,7 @@ fn apply_tool_kind_fields(kind: &mut ToolKind, parsed: &BTreeMap<Field, f64>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Field {
     Wrap(rotary_view::Number),
+    RotarySurface(rotary_view::SurfaceNumber),
     LiftHeight,
     OperationTop,
     StartX,
@@ -1535,6 +1536,7 @@ impl Field {
         }
         match self {
             Self::Wrap(_) => unreachable!(),
+            Self::RotarySurface(number) => number.label(),
             Field::OperationTop => "Cutting top Z (mm)",
             Field::StartX => "Start X (mm)",
             Field::StartY => "Start Y (mm)",
@@ -1694,6 +1696,7 @@ impl Field {
     fn help(self) -> &'static str {
         match self {
             Field::Wrap(_) => "Cylindrical wrap in millimetres. Radius plus offset defines the development circumference. Surface Z is the flat drawing's radial reference; the seam sets rotary zero. Cylinder selection derives radius and axis centre from CAD.",
+            Field::RotarySurface(number) => number.help(),
             Field::LiftHeight => "Distance above the cutting level for local linking moves, in millimetres. Adaptive links that withdraw from walls lift at least 0.2 mm. Other zero-height links remain at depth. Lifts are limited to clearance; distant links still retract fully.",
             Field::BoreDiameter => "Finished feature diameter at the top height.",
             Field::BoreTaper => "Positive narrows downward; negative widens downward. Undercuts are rejected.",
@@ -2540,7 +2543,7 @@ struct App {
     open_op_menu: Option<u32>,
     /// Export only the exact context-menu job that requested a save dialog.
     pending_toolpath_export: Option<crate::JobStamp>,
-    pending_simulation: Option<crate::JobStamp>,
+    pending_simulation: Option<(crate::JobStamp, Option<u32>)>,
     pending_processing_time: Option<processing_time_view::PendingProcessingTime>,
     processing_time_dialog: Option<processing_time_view::ProcessingTimeDialog>,
     simulation: Option<SimulationPlayer>,
@@ -3376,6 +3379,7 @@ enum Message {
     PassTransitionChanged(cam_model::ParallelTransition),
     ScallopSmoothingToggled(bool),
     ScallopRetractionChanged(cam_model::ScallopRetraction),
+    AdaptiveEntryChanged(cam_model::AdaptiveEntry),
     ScallopOrderChanged(cam_model::ScallopOrder),
     SpiralModeChanged(cam_model::SpiralMode),
     SpiralOrderChanged(cam_model::SpiralOrder),
@@ -3490,6 +3494,7 @@ enum Message {
     ToolpathCommand(TreeNode, ToolpathAction),
     ProcessingTimeFeedOverride(String),
     ProcessingTimeClose,
+    CancelProcessingTime,
     SimulationPlayPause,
     SimulationToolpathStart,
     SimulationPreviousOperation,
@@ -4833,8 +4838,6 @@ impl App {
                 | Message::SetupDelete(_)
         ) {
             self.model_view = None;
-            self.pending_simulation = None;
-            self.pending_processing_time = None;
         }
         // Any action other than opening a group-popup closes the open one (so a
         // command picked from a popup, or a click elsewhere, dismisses it).
@@ -7140,48 +7143,41 @@ impl App {
             }
             Message::PollRun => {
                 self.poll_operation_preview();
-                if self.controller.poll_run() {
-                    self.record_status_messages();
-                    self.report_run();
-                    if let Some(pending) = self.pending_processing_time.take() {
-                        if self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&pending.stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        }) {
-                            self.open_processing_time_dialog(pending);
+                if let Some((stamp, estimate)) = self.controller.poll_processing_time() {
+                    if let Some(pending) = self
+                        .pending_processing_time
+                        .take_if(|pending| pending.stamp == stamp)
+                    {
+                        self.open_processing_time_dialog(pending.label, estimate);
+                    }
+                }
+                if self.controller.processing_time_progress().is_none() {
+                    self.pending_processing_time = None;
+                }
+                if let Some(setup) = self.controller.poll_run_result() {
+                    self.record_setup_status_messages(setup);
+                    self.report_setup_run(setup);
+                    let outcome = self.controller.run_outcome_for_setup(setup).unwrap();
+                    let stamp = outcome.stamp.clone();
+                    let complete = outcome.completion == JobCompletion::Complete
+                        && setup == self.controller.active_setup_id();
+                    if let Some((_, operation)) = self
+                        .pending_simulation
+                        .take_if(|(requested, _)| Some(&*requested) == stamp.as_ref())
+                    {
+                        if complete {
+                            let player =
+                                SimulationPlayer::new_for_operation(&self.controller, operation);
+                            self.open_simulation_player(player);
                         }
                     }
-                    if self.pending_simulation.take().is_some_and(|stamp| {
-                        self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        })
-                    }) {
-                        let operation = (self.focus_ops.len() == 1)
-                            .then(|| self.focus_ops.iter().next().copied())
-                            .flatten();
-                        match SimulationPlayer::new_for_operation(&self.controller, operation) {
-                            Ok(mut player) => {
-                                player.sync_force_material(&self.library);
-                                player.configure(
-                                    &self.settings.simulation,
-                                    self.settings.view.stock_color,
-                                );
-                                self.simulation = Some(player);
-                                self.status =
-                                    "Simulation ready. Press Play or drag the timeline.".into();
-                            }
-                            Err(error) => self.report_error(error),
+                    if self.pending_toolpath_export.is_some()
+                        && self.pending_toolpath_export == stamp
+                    {
+                        self.pending_toolpath_export = None;
+                        if complete {
+                            return self.update(Message::ExportNc);
                         }
-                    }
-                    let export = self.pending_toolpath_export.take().is_some_and(|stamp| {
-                        self.controller.outcome().is_some_and(|outcome| {
-                            outcome.stamp.as_ref() == Some(&stamp)
-                                && outcome.completion == JobCompletion::Complete
-                        })
-                    });
-                    if export {
-                        return self.update(Message::ExportNc);
                     }
                 }
             }
@@ -7189,13 +7185,17 @@ impl App {
                 self.cancel_operation_preview();
                 self.status = "Operation preview cancelled.".into();
             }
+            Message::CancelProcessingTime => {
+                self.pending_processing_time = None;
+                self.controller.cancel_processing_time();
+                self.status = "Processing time estimate cancelled.".into();
+            }
             Message::CancelRun => {
                 self.pending_toolpath_export = None;
                 self.pending_simulation = None;
-                self.pending_processing_time = None;
                 self.processing_time_dialog = None;
                 self.controller.cancel_run();
-                self.cancel_operation_preview();
+                self.suppress_operation_preview();
                 self.status = "Run cancelled. Run again before exporting.".into();
             }
             Message::CancelCadImport => {
@@ -7658,6 +7658,13 @@ impl App {
                 {
                     self.status = "Export blocked: OK or Cancel pending inspector changes and geometry selection first.".into();
                     return iced::Task::none();
+                }
+                if let Some(id) = self
+                    .controller
+                    .outcome()
+                    .and_then(|outcome| outcome.export_operation)
+                {
+                    return self.toolpath_command(TreeNode::Operation(id), ToolpathAction::Export);
                 }
                 // **Post before opening the dialog.** The refusal used to come *after*
                 // the operator had picked a folder and a filename, which reads as "saved"
@@ -8956,10 +8963,26 @@ impl App {
                     }
                     Operation::Parallel(p) => p.params.retraction = policy,
                     Operation::Spiral(p) => p.params.retraction = policy,
+                    Operation::Adaptive(p) => {
+                        if let Some(rotary) = &mut p.params.rotary {
+                            rotary.retraction = policy;
+                        } else {
+                            p.params.retraction = policy;
+                        }
+                    }
                     _ => {}
                 });
                 self.refresh_operation_fields();
             }
+            Message::AdaptiveEntryChanged(entry) => self.edit_operation_draft(|op| {
+                if let Operation::Adaptive(op) = op {
+                    if let Some(rotary) = &mut op.params.rotary {
+                        rotary.entry = entry;
+                    } else {
+                        op.params.entry = entry;
+                    }
+                }
+            }),
             Message::ScallopOrderChanged(order) => {
                 self.edit_operation_draft(|op| {
                     if let Operation::Parallel(p) = op {
@@ -9641,8 +9664,6 @@ impl App {
             Message::RenumberConfirmed(false) => {}
             Message::OpMenu(id) => {
                 self.inspector_active = false;
-                self.pending_simulation = None;
-                self.pending_processing_time = None;
                 // Context-clicking a member of the current highlight set keeps the
                 // whole set available to group commands; a fresh row establishes a
                 // one-operation selection.
@@ -9743,7 +9764,10 @@ impl App {
             } else {
                 iced::Subscription::none()
             },
-            if self.controller.run_needs_poll() || self.operation_preview.needs_poll() {
+            if self.controller.run_needs_poll()
+                || self.operation_preview.needs_poll()
+                || self.controller.processing_time_needs_poll()
+            {
                 iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::PollRun)
             } else {
                 iced::Subscription::none()
@@ -10360,6 +10384,17 @@ impl App {
     /// its shaft, not a (variable) flute diameter, so `ToolDiameter` reads "Shank
     /// diameter" there.
     fn field_label(&self, field: Field) -> &'static str {
+        if matches!(field, Field::AdaptiveOptimalLoad | Field::Stepdown)
+            && self
+                .parameter_operation()
+                .is_some_and(|op| op.rotary_surface().is_some())
+        {
+            return if field == Field::Stepdown {
+                "Maximum radial stepdown (mm)"
+            } else {
+                "Stepover (mm)"
+            };
+        }
         if field == Field::Engagement && matches!(self.operation_draft, Some(Operation::Pocket(_)))
         {
             return "Adaptive stepover (mm)";
@@ -10411,6 +10446,17 @@ impl App {
     /// the cutting disc, …), so the help matches the (kind-aware) label. Non-tool fields,
     /// and kinds where the generic wording already fits, fall back to `field.help()`.
     fn field_help(&self, field: Field) -> &'static str {
+        if matches!(field, Field::AdaptiveOptimalLoad | Field::Stepdown)
+            && self
+                .parameter_operation()
+                .is_some_and(|op| op.rotary_surface().is_some())
+        {
+            return if field == Field::Stepdown {
+                "Maximum change in radius between roughing layers."
+            } else {
+                "Spacing between successive offsets or the pitch of a roughing spiral."
+            };
+        }
         if field == Field::Engagement && matches!(self.operation_draft, Some(Operation::Pocket(_)))
         {
             return "Target radial width of cut along a straight wall. Tight curves can exceed this value; adaptive clearing reduces full-width slotting.";
@@ -14252,7 +14298,9 @@ fn op_kind(op: &Operation) -> &'static str {
         Operation::Thread(_) => "Thread",
         Operation::Engrave(_) => "Engrave",
         Operation::Carve(_) => "Carve",
+        Operation::Adaptive(o) if o.params.rotary.is_some() => "Rotary Roughing",
         Operation::Adaptive(_) => "3D Adaptive Clearing",
+        Operation::Parallel(o) if o.params.rotary.is_some() => "Rotary Parallel",
         Operation::Parallel(o) if o.params.scallop => "3D Scallop",
         Operation::Parallel(_) => "3D Parallel",
         Operation::Spiral(_) => "3D Spiral",
@@ -14274,6 +14322,9 @@ fn op_field(op: &Operation, field: Field) -> Option<f64> {
     }
     if let Field::Wrap(number) = field {
         return op.rotary_wrap().map(|w| number.get(w));
+    }
+    if let Field::RotarySurface(number) = field {
+        return number.parameter().value(op);
     }
     match (op, field) {
         (Operation::Pocket(o), Field::LiftHeight) => Some(o.clear.lift_height),
@@ -17639,6 +17690,41 @@ mod multi_setup_draft_tests {
         assert!(!wrap.unwrap_geometry);
         assert_eq!(app.height_draft, heights);
         assert_eq!(app.height_offsets, offsets);
+    }
+
+    #[test]
+    fn rotary_surface_uses_the_indexed_height_and_linking_fields() {
+        for kind in [OpKind::Adaptive, OpKind::Parallel] {
+            let mut app = blank_app();
+            let operation = app.controller.operation_template(kind, 1);
+            let id = operation.id();
+            app.controller.add_operation(operation);
+            app.begin_operation_draft(id);
+            app.rotary_action(rotary_view::Action::Indexed(true));
+            let linking_fields = |app: &App| {
+                app.inspector_fields()
+                    .into_iter()
+                    .filter(|field| operation_tabs::field_tab(*field) == OperationTab::Linking)
+                    .collect::<Vec<_>>()
+            };
+            let fields = linking_fields(&app);
+            let field = if kind == OpKind::Adaptive {
+                Field::LeadInSize
+            } else {
+                Field::ScallopSafeDistance
+            };
+            assert!(fields.contains(&field));
+            send(&mut app, Message::FieldChanged(field, "1.25".into()));
+            let heights = app.height_draft.clone();
+            app.rotary_action(rotary_view::Action::Surface);
+            assert_eq!(linking_fields(&app), fields);
+            assert_eq!(app.fields[&field], "1.25");
+            assert_eq!(app.height_draft, heights);
+            for tab in [OperationTab::Heights, OperationTab::Linking] {
+                app.operation_tab = tab;
+                let _view = app.operation_inspector(id);
+            }
+        }
     }
 
     #[test]

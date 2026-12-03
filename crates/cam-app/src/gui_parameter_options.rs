@@ -33,6 +33,14 @@ impl OptionMenu {
     }
 
     pub(super) fn seed_system_context(&self, operation: &Operation, template: &mut Operation) {
+        if ROTARY_SURFACE_OPTIONS
+            .iter()
+            .any(|spec| spec.name == self.spec.name)
+            || (self.spec.name == RETRACTION.spec.name
+                && matches!(operation, Operation::Adaptive(p) if p.params.rotary.is_some()))
+        {
+            template.set_rotary_surface(true);
+        }
         match (operation, template) {
             (Operation::Parallel(current), Operation::Parallel(system))
                 if self.spec.name == RETRACTION.spec.name =>
@@ -183,7 +191,29 @@ settings! {
         MachiningType::ThreeAxis => RotaryAction::Enable(false),
         MachiningType::Indexed => RotaryAction::Indexed(true),
         MachiningType::Wrap => RotaryAction::Enable(true),
+        MachiningType::RotarySurface => RotaryAction::Surface,
     });
+    ROTARY_FINISH_STYLE: cam_model::RotaryFinishStyle = "rotaryFinishStyle", |op| match op {
+        Operation::Parallel(p) => p.params.rotary.map(|rotary| rotary.style),
+        _ => None,
+    }, |style| Message::Rotary(RotaryAction::FinishStyle(style));
+    ROTARY_ROUGH_STYLE: cam_model::RotaryRoughStyle = "rotaryRoughStyle", |op| match op {
+        Operation::Adaptive(p) => p.params.rotary.map(|rotary| rotary.style),
+        _ => None,
+    }, |style| Message::Rotary(RotaryAction::RoughStyle(style));
+    ROTARY_ROUGH_ENTRY: cam_model::AdaptiveEntry = "rotaryRoughEntry", |op| match op {
+        Operation::Adaptive(p) => p.params.rotary.map(|rotary| rotary.entry),
+        _ => None,
+    }, Message::AdaptiveEntryChanged;
+    ADAPTIVE_ENTRY: cam_model::AdaptiveEntry = "adaptiveEntry", |op| match op {
+        Operation::Adaptive(p) if p.params.rotary.is_none() => Some(p.params.entry),
+        _ => None,
+    }, Message::AdaptiveEntryChanged;
+    ROTARY_AXIAL_LIMITS: bool = "rotaryAxialLimits", |op| op.rotary_surface().map(|rotary| rotary.axial_limits.is_some()), |enabled| Message::Rotary(RotaryAction::AxialLimits(enabled));
+    ROTARY_ANGULAR_LIMITS: bool = "rotaryAngularLimits", |op| match op {
+        Operation::Parallel(p) => p.params.rotary.filter(|rotary| rotary.style != cam_model::RotaryFinishStyle::Spiral).map(|rotary| rotary.angular_limits.is_some()),
+        _ => None,
+    }, |enabled| Message::Rotary(RotaryAction::AngularLimits(enabled));
     ROTARY_AXIS: RotaryAxis = "indexAxis", |_| Some(RotaryIndex::default().axis), |value| Message::Rotary(RotaryAction::IndexAxis(value));
     ROTARY_ANGLE_MODE: IndexMode = "indexAngleMode", |op| Some(if op.supports_automatic_index() { IndexMode::Auto } else { IndexMode::Manual }), |value| Message::Rotary(RotaryAction::IndexMode(value));
     ROTARY_ORDER: RotaryMachiningOrder = "indexMachiningOrder", |_| Some(RotaryMachiningOrder::default()), |value| Message::Rotary(RotaryAction::IndexOrder(value));
@@ -293,6 +323,7 @@ settings! {
     RETRACTION: ScallopRetraction = "retractionPolicy", |op| match op {
         Operation::Parallel(p) => Some(p.params.retraction_policy()),
         Operation::Spiral(p) => Some(p.params.retraction),
+        Operation::Adaptive(p) => Some(p.params.retraction_policy()),
         _ => None,
     }, Message::ScallopRetractionChanged;
     ADAPTIVE_CLIMB: bool = "climb", get!(Adaptive(a) => a.params.climb), Message::AdaptiveClimbToggled;
@@ -404,6 +435,14 @@ pub(super) fn depth_toggle(toggle: DepthToggle) -> Setting<bool> {
     }
 }
 
+const ROTARY_SURFACE_OPTIONS: &[&OptionSpec] = &[
+    ROTARY_FINISH_STYLE.spec,
+    ROTARY_ROUGH_STYLE.spec,
+    ROTARY_ROUGH_ENTRY.spec,
+    ROTARY_AXIAL_LIMITS.spec,
+    ROTARY_ANGULAR_LIMITS.spec,
+];
+
 impl App {
     pub(super) fn creation_cooling_override(&self) -> Option<Cooling> {
         let op = self.operation_draft.as_ref()?;
@@ -436,6 +475,13 @@ impl App {
 
     pub(super) fn seed_user_rotary_wrap_options(&mut self) {
         self.seed_user_options(&[ROTARY_UNWRAP.spec]);
+    }
+
+    pub(super) fn seed_user_rotary_surface_options(&mut self) {
+        self.seed_user_options(ROTARY_SURFACE_OPTIONS);
+        if matches!(self.parameter_operation(), Some(Operation::Adaptive(_))) {
+            self.seed_user_options(&[RETRACTION.spec]);
+        }
     }
 
     fn seed_user_options(&mut self, options: &[&OptionSpec]) {
@@ -497,6 +543,15 @@ impl App {
         };
         match (message, op) {
             (Message::Rotary(RotaryAction::Enable(true)), op) => op.supports_rotary_wrap(),
+            (Message::Rotary(RotaryAction::Surface), op) => op.supports_rotary_surface(),
+            (Message::Rotary(RotaryAction::FinishStyle(_) | RotaryAction::RoughStyle(_)), op) => {
+                op.rotary_surface().is_some()
+            }
+            (Message::AdaptiveEntryChanged(_), op) => matches!(op, Operation::Adaptive(_)),
+            (Message::Rotary(RotaryAction::AxialLimits(_)), op) => op.rotary_surface().is_some(),
+            (Message::Rotary(RotaryAction::AngularLimits(_)), op) => {
+                (ROTARY_ANGULAR_LIMITS.spec.read)(op).is_some()
+            }
             (Message::Rotary(RotaryAction::IndexMode(IndexMode::Auto)), op) => {
                 self.rotary_index_draft.is_some() && op.supports_automatic_index()
             }
@@ -558,6 +613,174 @@ mod tests {
     use super::*;
     use crate::config::tests::Scratch;
     use parameter_defaults::Action;
+
+    #[test]
+    fn adaptive_linking_controls_keep_planar_and_rotary_choices() {
+        use cam_model::AdaptiveEntry::{Helical, Straight};
+        let (mut app, _) = App::new();
+        app.controller = AppController::new(crate::default_machine());
+        app.settings.parameter_defaults.clear();
+        app.cad_pending_kind = Some(OpKind::Adaptive);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
+        let _ = app.update(Message::AdaptiveEntryChanged(Straight));
+        let _ = app.update(Message::ScallopRetractionChanged(
+            ScallopRetraction::Minimum,
+        ));
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ADAPTIVE_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+        let _ = app.operation_linking_controls(operation, false);
+
+        app.rotary_action(RotaryAction::Surface);
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ROTARY_ROUGH_ENTRY.spec.read)(operation),
+            Some(encode(&Helical))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Shortest))
+        );
+
+        app.rotary_action(RotaryAction::Enable(false));
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ADAPTIVE_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+    }
+
+    #[test]
+    fn rotary_styles_and_limit_toggles_share_option_defaults() {
+        use cam_model::RotaryFinishStyle::{Circular, Line, Spiral};
+        let (mut app, _) = App::new();
+        app.controller = AppController::new(crate::default_machine());
+        app.settings.parameter_defaults.clear();
+        app.cad_pending_kind = Some(OpKind::Parallel);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Parallel, 1));
+        app.rotary_action(RotaryAction::Surface);
+        app.rotary_action(RotaryAction::FinishStyle(Circular));
+        app.rotary_action(RotaryAction::AxialLimits(true));
+        app.rotary_action(RotaryAction::AngularLimits(true));
+        let scratch = Scratch::new("rotary-option-defaults");
+        let path = scratch.file("settings.json");
+        for (menu, system) in [
+            (
+                ROTARY_FINISH_STYLE.selection(
+                    &Circular,
+                    Circular.to_string(),
+                    &[Line, Circular, Spiral],
+                ),
+                encode(&Line),
+            ),
+            (
+                ROTARY_AXIAL_LIMITS.selection(&true, "On".into(), &[false, true]),
+                encode(&false),
+            ),
+            (
+                ROTARY_ANGULAR_LIMITS.selection(&true, "On".into(), &[false, true]),
+                encode(&false),
+            ),
+        ] {
+            app.save_option_default(&menu, |app, settings| {
+                app.save_preferences_to(settings, &path)
+            });
+            let _ = app.update(Message::OpenParameterOptionMenu(menu.clone()));
+            assert!(app.parameter_menu_overlay().is_some());
+            let _ = app.update(Message::ParameterMenuAction(Action::ResetSystem));
+            assert_eq!(
+                (menu.spec.read)(app.parameter_operation().unwrap()),
+                Some(system)
+            );
+            let _ = app.update(Message::OpenParameterOptionMenu(menu.clone()));
+            let _ = app.update(Message::ParameterMenuAction(Action::ResetUser));
+            assert_eq!(
+                (menu.spec.read)(app.parameter_operation().unwrap()),
+                Some(menu.source)
+            );
+        }
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Parallel, 1));
+        app.fields.clear();
+        app.rotary_action(RotaryAction::Surface);
+        let operation = app.parameter_operation().unwrap();
+        assert_eq!(
+            (ROTARY_FINISH_STYLE.spec.read)(operation),
+            Some(encode(&Circular))
+        );
+        assert_eq!(
+            (ROTARY_AXIAL_LIMITS.spec.read)(operation),
+            Some(encode(&true))
+        );
+        assert_eq!(
+            (ROTARY_ANGULAR_LIMITS.spec.read)(operation),
+            Some(encode(&true))
+        );
+        app.rotary_action(RotaryAction::FinishStyle(Spiral));
+        assert!(!app.option_default_allowed(&Message::Rotary(RotaryAction::AngularLimits(true))));
+
+        use cam_model::AdaptiveEntry::{Helical, Straight};
+        use cam_model::RotaryRoughStyle::{Offset, OffsetAndSpiral};
+        app.cad_pending_kind = Some(OpKind::Adaptive);
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
+        app.fields.clear();
+        app.rotary_action(RotaryAction::Surface);
+        for menu in [
+            MACHINING_TYPE.selection(
+                &MachiningType::RotarySurface,
+                MachiningType::RotarySurface.to_string(),
+                &[MachiningType::ThreeAxis, MachiningType::RotarySurface],
+            ),
+            ROTARY_ROUGH_STYLE.selection(
+                &OffsetAndSpiral,
+                OffsetAndSpiral.to_string(),
+                &[Offset, OffsetAndSpiral],
+            ),
+            ROTARY_ROUGH_ENTRY.selection(&Straight, Straight.to_string(), &[Helical, Straight]),
+            RETRACTION.selection(
+                &ScallopRetraction::Minimum,
+                ScallopRetraction::Minimum.to_string(),
+                &[
+                    ScallopRetraction::Full,
+                    ScallopRetraction::Minimum,
+                    ScallopRetraction::Shortest,
+                ],
+            ),
+        ] {
+            app.save_option_default(&menu, |app, settings| {
+                app.save_preferences_to(settings, &path)
+            });
+        }
+        app.operation_draft = Some(app.controller.operation_template(OpKind::Adaptive, 1));
+        app.fields.clear();
+        app.seed_user_option_defaults();
+        let operation = app.parameter_operation().unwrap();
+        assert!(operation.rotary_surface().is_some());
+        assert_eq!(
+            (ROTARY_ROUGH_STYLE.spec.read)(operation),
+            Some(encode(&OffsetAndSpiral))
+        );
+        assert_eq!(
+            (ROTARY_ROUGH_ENTRY.spec.read)(operation),
+            Some(encode(&Straight))
+        );
+        assert_eq!(
+            (RETRACTION.spec.read)(operation),
+            Some(encode(&ScallopRetraction::Minimum))
+        );
+        let reopened: Operation =
+            serde_json::from_str(&serde_json::to_string(operation).unwrap()).unwrap();
+        assert_eq!(&reopened, operation);
+    }
 
     #[test]
     fn checkbox_and_dropdown_defaults_round_trip_and_seed_new_operations() {

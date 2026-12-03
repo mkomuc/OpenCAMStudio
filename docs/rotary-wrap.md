@@ -1,10 +1,33 @@
-# Fourth-axis wrap milling
+# Fourth-axis milling
 
 Profile and Pocket operations can wrap a planar toolpath around a cylinder. Pocket's
 engagement-limited **2D adaptive clearing** uses the same wrapping workflow. This
 implements the cylinder selection → unwrap boundary → compute planar passes →
 rewrap toolpath workflow shown in the supplied *Fusion Rotary Wrap Toolpath – 4Th
 Axis Milling* tutorial. It is cylindrical milling, not general four-axis surfacing.
+
+## 3D rotary roughing and finishing
+
+1. In Setup, select **Fixed Round** or **Relative Round** stock and align it with setup X for **A** or setup Y for **B**. The round blank determines the axis, center, and starting roughing radius.
+2. Select the machining body or faces. Create **3D Adaptive Clearing** for roughing or **3D Parallel** for finishing, then choose **Multi-axis → 4-axis Rotary**. The operation appears as **Rotary Roughing** or **Rotary Parallel**. Set **Front** and **Back** limits to restrict the axial range. The default comes from the CAD selection.
+3. For roughing, set the **maximum radial stepdown**, **stepover**, and any **Stock to Leave**. **Offset** clears successive radial layers with offsets around the available stock regions. **Offset and Spiral** uses a continuous helix wherever an entire band is clear to cut and uses offsets in interrupted regions. Set an **Inner radius** to limit the radial depth.
+4. For finishing, **Line** follows the surface axially at successive angle increments. **Circular** cuts separate cross-sections spaced by the linear stepover. **Spiral** joins full circles at the two ends with a continuous helix. Line and Circular can be limited to a sector. A transverse **Tool offset** lets the cutter work away from the rotary centerline.
+5. Set the **Heights** references and offsets in setup Z and choose the **Linking** settings as for 3+1 Indexed. The viewport shows heights above the rotary centerline as concentric cylinders and labels their radii. Top and bottom limit the cutting heights. Repositioning uses the retract plane or a checked local link. Full repositioning clears the rotating blank and fixtures.
+6. Generate and verify the roughing and finishing in order. The finish follows the reachable outside surface. Narrow recesses, undercuts, axial end faces, and cuts blocked by the shank may need a different cutter or setup.
+
+The strategies use the independent CAD machining mesh and support flat, ball
+and bull-nose end mills. Roughing uses sampled, conservative layer boundaries.
+Rotary Roughing offers **Helical** and **Straight** entry in **Linking**.
+Straight entry plunges at the plunge feed with the axial position and rotary
+angle fixed. **Full retraction** uses the retract height between passes.
+**Minimum retraction** uses a checked raised traverse when possible.
+**Shortest path** also tries to reuse the end of the previous cut. The
+**Lift height** adds clearance to local links.
+
+The [Fusion Rotary Roughing](https://help.autodesk.com/cloudhelp/ENU/Fusion-CAM/files/MFG-MULTI-AXIS-ROTARY-POCKET-STEPS.htm)
+and [Rotary Parallel](https://help.autodesk.com/view/fusion360/ENU/?contextId=MFG-MULTI-AXIS-ROTARY)
+documentation describes the corresponding pass styles. See the [post notes](#geometry-and-motion)
+for rotary output.
 
 ## Workflow
 

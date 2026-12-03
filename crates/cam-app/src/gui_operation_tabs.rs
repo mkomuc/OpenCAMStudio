@@ -66,6 +66,12 @@ impl OperationTab {
 pub(super) fn field_tab(field: Field) -> OperationTab {
     match field {
         Field::Wrap(_) => OperationTab::MultiAxis,
+        Field::RotarySurface(
+            rotary_view::SurfaceNumber::Offset
+            | rotary_view::SurfaceNumber::Front
+            | rotary_view::SurfaceNumber::Back,
+        ) => OperationTab::MultiAxis,
+        Field::RotarySurface(_) => OperationTab::Passes,
         Field::SpindleRpm
         | Field::CuttingSpeed
         | Field::FeedPerTooth
@@ -132,6 +138,21 @@ fn operation_field_section(field: Field, tab: OperationTab) -> &'static str {
         OperationTab::Tool => "Cutting data",
         OperationTab::Geometry => "Geometry",
         OperationTab::Heights => "Blind hole clearance",
+        OperationTab::MultiAxis => match field {
+            Field::RotarySurface(
+                rotary_view::SurfaceNumber::Front | rotary_view::SurfaceNumber::Back,
+            ) => "Axial limits",
+            _ => "Multi-axis",
+        },
+        _ if matches!(
+            field,
+            Field::RotarySurface(
+                rotary_view::SurfaceNumber::StartAngle | rotary_view::SurfaceNumber::EndAngle
+            )
+        ) =>
+        {
+            "Angular limits"
+        }
         _ if matches!(field, Field::BoreRadialStock | Field::BoreAxialStock) => "Stock to Leave",
         _ => "Passes",
     }
@@ -200,6 +221,9 @@ pub(super) fn set_operation_start_coordinate(op: &mut Operation, axis: usize, va
 pub(super) fn operation_field_invalid(op: &Operation, field: Field, value: f64) -> bool {
     if let Field::Wrap(number) = field {
         return number.invalid(value);
+    }
+    if let Field::RotarySurface(number) = field {
+        return number.parameter().validate_value(op, value).is_err();
     }
     if !value.is_finite() {
         return true;
@@ -477,6 +501,14 @@ impl App {
         );
         if tab == OperationTab::MultiAxis {
             list = list.push(self.rotary_controls(op));
+            if let Some(rotary) = op.rotary_surface() {
+                list = list.section("Axial limits").push(
+                    row![
+                        label_help("Limit axial range", "Set the front and back cutter limits along the rotary axis. The selected model supplies the limits by default.", self.tooltips),
+                        ROTARY_AXIAL_LIMITS.checkbox(rotary.axial_limits.is_some(), 15)
+                    ].spacing(8).align_y(Alignment::Center)
+                );
+            }
         }
         if let (OperationTab::Geometry, Some(auto)) = (tab, automatic) {
             list = list.push(self.geometry_list(cad_geometry_labels(&auto.selected)));
@@ -557,18 +589,20 @@ impl App {
                 }
             }
             if let Operation::Adaptive(adaptive) = op {
-                list = list
-                    .section("Geometry")
-                    .push(text("Tool containment").size(12));
-                list = list.push(CONTAINMENT.picker(
-                    adaptive.params.containment,
-                    &[
-                        cam_model::AdaptiveContainment::Inside,
-                        cam_model::AdaptiveContainment::Center,
-                        cam_model::AdaptiveContainment::Outside,
-                    ],
-                    Length::Fill,
-                ));
+                if adaptive.params.rotary.is_none() {
+                    list = list
+                        .section("Geometry")
+                        .push(text("Tool containment").size(12));
+                    list = list.push(CONTAINMENT.picker(
+                        adaptive.params.containment,
+                        &[
+                            cam_model::AdaptiveContainment::Inside,
+                            cam_model::AdaptiveContainment::Center,
+                            cam_model::AdaptiveContainment::Outside,
+                        ],
+                        Length::Fill,
+                    ));
+                }
             }
         }
         if tab == OperationTab::Geometry
@@ -659,11 +693,57 @@ impl App {
         if let (OperationTab::Passes, Operation::Drill(drill)) = (tab, op) {
             list = list.push(self.drill_cycle_controls(drill));
         }
+        if tab == OperationTab::Passes {
+            match op {
+                Operation::Parallel(p) => {
+                    use cam_model::RotaryFinishStyle::{Circular, Line, Spiral};
+                    if let Some(rotary) = p.params.rotary {
+                        list = list.section("Passes").push(operation_picker(
+                            "Rotary pass style",
+                            "Line indexes between axial passes. Circular cuts separate cross-sections. Spiral continuously advances along the rotary axis.",
+                            self.tooltips, rotary.style, &[Line, Circular, Spiral], ROTARY_FINISH_STYLE,
+                        ));
+                        if rotary.style == Line {
+                            list = list.push(
+                                row![
+                                    label_help("Both ways (zigzag)", "Alternate the axial cutting direction on successive Line passes.", self.tooltips),
+                                    PARALLEL_BOTH_WAYS.checkbox(p.params.both_ways, 15)
+                                ].spacing(8).align_y(Alignment::Center),
+                            );
+                        }
+                        if rotary.style != Spiral {
+                            list = list.section("Angular limits").push(
+                                row![
+                                    label_help("Limit angular range", "Machine between the start and end angles. The full circumference is machined by default.", self.tooltips),
+                                    ROTARY_ANGULAR_LIMITS.checkbox(rotary.angular_limits.is_some(), 15)
+                                ].spacing(8).align_y(Alignment::Center),
+                            );
+                        }
+                    }
+                }
+                Operation::Adaptive(p) => {
+                    use cam_model::RotaryRoughStyle::{Offset, OffsetAndSpiral};
+                    if let Some(rotary) = p.params.rotary {
+                        list = list.section("Passes").push(operation_picker(
+                            "Rotary pass style",
+                            "Offset follows machining boundaries. Offset and Spiral uses continuous spirals where a complete band can be cleared.",
+                            self.tooltips, rotary.style, &[Offset, OffsetAndSpiral], ROTARY_ROUGH_STYLE,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         for field in self.geometry_operation_fields(op) {
             if drill_cycle::FIELDS.contains(&field) {
                 continue;
             }
             if matches!(field, Field::Wrap(_)) {
+                continue;
+            }
+            if field == Field::RampFeed
+                && matches!(op, Operation::Adaptive(p) if p.params.entry_strategy() == cam_model::AdaptiveEntry::Straight)
+            {
                 continue;
             }
             if tab == OperationTab::Linking {
@@ -1241,7 +1321,7 @@ impl App {
                     }
                 }
             }
-            Operation::Parallel(p) if tab == OperationTab::Passes => {
+            Operation::Parallel(p) if tab == OperationTab::Passes && p.params.rotary.is_none() => {
                 list = list.section("Passes").push(
                     row![
                         text("Scallop (surface offsets)").size(12),
@@ -1280,7 +1360,9 @@ impl App {
                     );
                 }
             }
-            Operation::Parallel(p) if tab == OperationTab::Geometry => {
+            Operation::Parallel(p)
+                if tab == OperationTab::Geometry && p.params.rotary.is_none() =>
+            {
                 list = list.push(operation_picker(
                     "Tool containment",
                     "Position of the cutter relative to the selected machining area. Tool center on boundary clips the scan rows to the selected face footprint, including around openings. Smooth turns can extend beyond the ends.",

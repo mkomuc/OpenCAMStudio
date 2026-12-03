@@ -41,6 +41,14 @@ verified.
 Stock to Leave is also available in Profile and Pocket, and as an axial allowance
 in Face. Apply the edit before generating. Entry and exit preferences are described
 in [entry and exit positions](lead-positions.md).
+
+Under **Ramping**, **Entry strategy** offers **Helical** and **Straight**.
+Straight entry feeds vertically at the plunge feed. Under **Linking moves**,
+**Full retraction** uses the clearance height for transfers. **Minimum
+retraction** uses a lower air traverse when the retract height, stock and setup
+obstacles allow it. **Shortest path** uses checked links over cleared material
+where possible. Existing operations default to **Helical** and **Shortest path**.
+
 Use [Lift height](lift-height.md) in **Lead-in and lead-out moves → Linking moves**
 to raise verified local transitions above the cutting level. Under **Leads and
 transitions**, **Lead-in arc radius** and **Lead-out arc radius** set the arc sizes
