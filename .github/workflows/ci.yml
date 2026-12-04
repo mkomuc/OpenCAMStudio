@@ -68,14 +68,71 @@ jobs:
       - name: Test (gui + gpu)
         run: cargo test -p cam-app --features gui
 
+  select-macos-runner:
+    name: Select macOS runner
+    if: >-
+      ${{ github.repository == 'mkomuc/OpenCAMStudio'
+          && github.actor_id == '118021274'
+          && github.triggering_actor == 'mkomuc'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.user.id == 118021274
+                  && github.event.pull_request.head.repo.full_name == github.repository)
+              || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    outputs:
+      runner: ${{ steps.select.outputs.runner }}
+      attempt: ${{ steps.select.outputs.attempt }}
+    steps:
+      - id: select
+        name: Look for an idle OpenCAM runner
+        env:
+          GH_RUNNER_STATUS_TOKEN: ${{ secrets.OPENCAM_RUNNER_STATUS_TOKEN }}
+        shell: bash
+        run: |
+          runner=macos-15
+          if [[ -n "$GH_RUNNER_STATUS_TOKEN" ]]; then
+            if response=$(curl --fail --silent --show-error --connect-timeout 4 --max-time 10 \
+                --header "Authorization: Bearer $GH_RUNNER_STATUS_TOKEN" \
+                --header 'Accept: application/vnd.github+json' \
+                --header 'X-GitHub-Api-Version: 2026-03-10' \
+                "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runners?per_page=100"); then
+              if local_runner=$(jq -er '
+                first(.runners[] | select(.ephemeral != false and .status == "online" and .busy == false)
+                  | . as $runner
+                  | select(.name | test("^opencam-ci-[a-f0-9]{32}$"))
+                  | select(any(.labels[]; .name == $runner.name))
+                  | .name)
+              ' <<< "$response"); then
+                runner=$local_runner
+                echo 'Selected an idle OpenCAM runner.'
+              else
+                echo 'No idle OpenCAM runner found. Using macos-15.'
+                jq -c '{
+                  total: .total_count,
+                  candidates: [.runners[] | select(.name | test("^opencam-ci-[a-f0-9]{32}$"))
+                    | . as $runner
+                    | {status, busy, ephemeral, matching_label: any(.labels[]?; .name == $runner.name)}]
+                }' <<< "$response"
+              fi
+            else
+              echo '::warning::Runner status unavailable. Using macos-15.'
+            fi
+          else
+            echo 'Runner status secret unavailable. Using macos-15.'
+          fi
+          printf 'runner=%s\nattempt=%s\n' "$runner" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   portable-compute:
     name: CPU compute (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &portable-compute-steps
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -83,6 +140,13 @@ jobs:
         run: 'cargo test --locked -p cam-toolpath --lib parallel::'
       - name: Stock meshing, cancellation and provenance
         run: cargo test --locked -p cam-sim --lib
+
+  portable-compute-macos:
+    needs: select-macos-runner
+    if: ${{ !cancelled() }}
+    name: CPU compute (macos-15)
+    runs-on: ${{ needs.select-macos-runner.outputs.attempt == github.run_attempt && needs.select-macos-runner.outputs.runner || 'macos-15' }}
+    steps: *portable-compute-steps
 
   licenses:
     name: license check (GPLv3-compat)
